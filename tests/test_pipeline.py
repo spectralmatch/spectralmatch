@@ -670,8 +670,7 @@ def test_pipeline_markov_final_output_auto_footprints_and_resume(tmp_path, monke
         steps=("markov_seamline",),
         shared_image_threads=None,
         markov_seamline_output_layer="cuts",
-        markov_seamline_mesh_max_triangle_area=8,
-        markov_seamline_mesh_min_triangle_angle=0,
+        markov_seamline_mesh_max_edge_length_curve=[[0, 4]],
     )
     result = pipeline(**options)
     assert result["output"] == result["markov_seamline"] == str(output)

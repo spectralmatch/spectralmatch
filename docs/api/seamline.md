@@ -178,7 +178,7 @@ The maximum inscribed circle width measures the hole's thickest interior region:
 
 The simplifier is an **inward greedy adaptation** of the vertex-restricted shortcut idea in [Shortcut Hulls (Bonerath et al., 2021)](https://arxiv.org/abs/2106.13620). The paper's algorithm constructs outer hulls and optimizes globally; this implementation does neither. It uses a priority queue of vertex removals, cached area and coordinate arithmetic for shortcut costs and displacement, and a spatial index of boundary vertices for local inward-ear checks. It balances normalized area loss and perimeter savings and bounds cumulative shortcut displacement. A final validity and containment check retains the input if numerical degeneracies defeat the local checks. Exterior and hole rings retain at least three vertices. It therefore cannot expand the valid region or fill a cloud hole. It is a local heuristic, and may leave vertices that a global optimizer could remove. Geometry checks can still be costly for very detailed footprints. Smoothing may introduce vertices before simplification; shortcut endpoints come from the geometry entering the simplifier.
 
-`markov_triangles` (also `Seamline.markov_triangles` and the `markov_triangles` CLI command) labels constrained Delaunay triangles using a Markov random field, then merges overlapping quadtree mosaics. Its dependencies are included in the standard `pip install spectralmatch` installation.
+`markov_triangles` (also `Seamline.markov_triangles` and the `markov_triangles` CLI command) labels an adaptive overlap mesh using a Markov random field, then merges overlapping quadtree mosaics. Its dependencies are included in the standard `pip install spectralmatch` installation.
 
 ```python
 from spectralmatch import markov_triangles
@@ -189,8 +189,7 @@ markov_triangles(
     input_layer="footprints",
     output_mask="seamlines.gpkg",
     image_field_name="image",
-    mesh_max_triangle_area=10000,
-    mesh_min_triangle_angle=20,
+    mesh_max_edge_length_curve=[[0, 20], [100, 20], [400, 200], [500, 200]],
     edge_variables_weights_gsds_bands=[
         ["laplacian_difference", 1.0, ["native"], [1]],
         ["laplacian_magnitude", 0.25, [100], [1]],
@@ -265,8 +264,53 @@ in Python. No statistic column is added to the input table. The output
 across triangles. Coverage and weighted seamlines reject `center_distance` and
 `triangle_area` because they lack triangle context.
 
-`mesh_max_triangle_area=10000` limits triangle area in squared projected CRS units (10000 m² in a metre-based CRS); no unit conversion is applied. `mesh_min_triangle_angle=20` controls minimum angles in degrees (0–30; 0 disables angle refinement). Angles forced by input boundaries can be smaller; numerical overlay slivers are retained without quality refinement. Overlay coordinates are stabilized at floating-point precision, not simplified at pixel scale. Libigl’s Triangle interface refines the combined valid-data footprint, retaining exterior boundaries, holes and islands without a regular grid. Each triangle must be fully covered by at least one candidate image or child mosaic; partially covering candidates cannot own it. Only triangles without a complete source are split along internal footprint boundaries and retriangulated. This preserves full coverage without imposing every internal boundary on the mesh. Detailed boundaries can still require small triangles. The previous `mesh_spacing` parameter has been removed; area is not an edge-length limit. Graph cuts optimize these discrete boundaries; they do not search every original pixel boundary. Alpha expansion finds a move-local minimum, not necessarily a global minimum. `smallest`-reduced differences can violate metric assumptions, so they use alpha-beta swaps. `foreground_path` and optional `foreground_layer` forbid seams through protected interiors by contracting intersecting triangle edges; infeasible protection raises an error.
+Triangle size is controlled by a piecewise straight line:
 
-`solver_max_iterations=50` limits graph-cut sweeps per node and warns when reached. Quadtree defaults are `quadtree_max_images_per_leaf=16`, `quadtree_overlap=0.1`, and `quadtree_max_depth=8`; `quadtree_max_depth=0` optimizes one global mesh. Each completed child acts as a virtual image at its parent. A node exceeding the one-million-triangle guard raises an error requesting a larger maximum triangle area; refinement also limits added vertices and checks the requested area bound. `image_threads=None` runs serially, a positive integer or `"cpu"` selects local processes, and `concurrent_processing_backend="dask"` with `dask_scheduler` uses the shared Dask executor. Parallelism is across quadtree nodes; a single root node uses one worker. GDAL reads and warps use one thread within each node to avoid inheriting an unusable thread pool from earlier raster stages. With `debug_logs=True`, mesh construction, adjacency, raster sampling, graph cuts and polygon merging report progress and elapsed time. Files must be accessible to all workers. The parent alone writes the output, and `.incomplete` markers prevent reuse after failures. `resume_from_outputs` accepts `"no"`, `"yes"`, and `"validate"`.
+```python
+mesh_max_edge_length_curve=[[0, 20], [100, 20], [400, 200], [500, 200]],
+```
+
+Each point is `[distance from a footprint boundary, maximum triangle edge length]`
+in projected CRS units. Every supplied point lies on the line. Adjacent points
+are joined with straight segments, and the value stays constant before the first
+and after the last point. Any number of points is accepted, including one for
+constant sizing. Distances must be nonnegative and strictly increasing; edge
+lengths must be positive and nondecreasing.
+
+In a metre-based CRS this example uses 20 m edges through distance 100 m, grows
+linearly to 200 m edges at distance 400 m, and stays at 200 m thereafter. `None`
+uses this default profile. There is no curve fitting, cubic smoothing, or separate
+area/angle control.
+
+Graph cuts optimize the mesh edges, not every original pixel boundary. Alpha
+expansion finds a move-local minimum, not necessarily a global minimum.
+`smallest`-reduced differences can violate metric assumptions, so they use
+alpha-beta swaps. `foreground_path` and optional `foreground_layer` forbid seams
+through protected interiors by contracting intersecting edges; infeasible
+protection raises an error.
+
+Adaptive meshing partitions exact coverage into regions with constant eligible sources.
+Single-source regions remain fixed polygonal faces, including their holes; they
+need no interior triangulation. Overlapping regions use adaptive square subdivisions
+and diagonals, with constrained triangulation of their exact boundary intersections.
+Every source-eligibility boundary is retained, so thin overlaps are not lost through
+centroid ownership tests. The curve gives an upper sizing bound, not a minimum
+edge size: clipping may create much shorter edges. A conservative distance bound over each cell determines
+its diagonal length; boundary clipping can create shorter edges and small angles.
+There is no recursive angle refinement. Boundary simplification is used only to
+accelerate distance queries, with its tolerance included in the conservative bound;
+it never changes the actual coverage polygons. Parent sizing also references the
+original footprints clipped to the node. This is spatial refinement by distance,
+not iterative seam-convergence refinement, and it does not guarantee an optimal
+seam. Graph cuts still optimize the available mesh edges.
+
+Raster sampling subtracts the map-space origin before converting coordinates to
+pixels. Invalid samples within 256 coordinate-scale floating-point steps of a
+footprint boundary may be retried a tiny distance inside the same polygon. This
+automatic tolerance is independent of mesh sizing and sampling GSD. Valid bands
+are preserved; genuine interior NoData still raises an error identifying the
+raster, coordinate, selected bands and sampling scale.
+
+`solver_max_iterations=50` limits graph-cut sweeps per node and warns when reached. Quadtree defaults are `quadtree_max_images_per_leaf=16`, `quadtree_overlap=0.1`, and `quadtree_max_depth=8`; `quadtree_max_depth=0` optimizes one global mesh. Each completed child acts as a virtual image at its parent. Each node has a three-million-face safety budget. Exceeding it raises an error requesting larger edge lengths in the profile. `image_threads=None` runs serially, a positive integer or `"cpu"` selects local processes, and `concurrent_processing_backend="dask"` with `dask_scheduler` uses the shared Dask executor. Parallelism is across quadtree nodes; a single root node uses one worker. GDAL reads and warps use one thread within each node to avoid inheriting an unusable thread pool from earlier raster stages. With `debug_logs=True`, mesh construction, adjacency, raster sampling, graph cuts and polygon merging report progress and elapsed time. Files must be accessible to all workers. The parent alone writes the output, and `.incomplete` markers prevent reuse after failures. `resume_from_outputs` accepts `"no"`, `"yes"`, and `"validate"`.
 
 ::: spectralmatch.seamline.Seamline

@@ -129,7 +129,7 @@ def test_center_ranking_owns_triangles_nearest_each_image(tmp_path, monkeypatch,
     output = _run(
         source, str(tmp_path / "center.gpkg"),
         image_rank_function="{var:quality} - 0.01 * {stat:center_distance}",
-        mesh_max_triangle_area=2.,
+        mesh_max_edge_length_curve=[[0, 2]],
         **({} if raster_costs else {"edge_variables_weights_gsds_bands": []}),
     )
     result = _assert_partition(source, output).set_index("image")
@@ -264,7 +264,7 @@ def test_spatial_ranking_matches_across_serial_process_and_dask(tmp_path, monkey
     }):
         output = _run(
             source, str(tmp_path / f"hierarchy{len(outputs)}.gpkg"),
-            image_rank_function=expression, mesh_max_triangle_area=8.,
+            image_rank_function=expression, mesh_max_edge_length_curve=[[0, 4]],
             quadtree_max_images_per_leaf=2, edge_variables_weights_gsds_bands=[], **mode,
         )
         outputs.append(_assert_partition(source, output).set_index("image"))

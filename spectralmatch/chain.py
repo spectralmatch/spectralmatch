@@ -220,8 +220,7 @@ def pipeline(
     ],
     markov_seamline_foreground_path: str | None = None,
     markov_seamline_foreground_layer: str | None = None,
-    markov_seamline_mesh_max_triangle_area: float = 10000,
-    markov_seamline_mesh_min_triangle_angle: float = 20,
+    markov_seamline_mesh_max_edge_length_curve: list | None = None,
     markov_seamline_quadtree_max_images_per_leaf: int = 16,
     markov_seamline_quadtree_overlap: float = 0.1,
     markov_seamline_quadtree_max_depth: int = 8,
@@ -300,8 +299,7 @@ def pipeline(
         markov_seamline_edge_variables_weights_gsds_bands: Terms [name_or_path, nonnegative weight, GSD selection, band selection]; use [value] for one value or {"average" | "largest" | "smallest": [values]} for two or more; GSDs are positive integers in CRS units or "native", bands are one-based integers; defaults weight difference 1 at "native" and magnitude 0.25 at GSD 100, both on band 1; zero disables a term.
         markov_seamline_foreground_path: Optional polygon mask forbidding seams through protected interiors; infeasible coverage raises ValueError.
         markov_seamline_foreground_layer: Optional layer in foreground_path; None reads the default layer.
-        markov_seamline_mesh_max_triangle_area: Positive maximum triangle area in squared projected CRS units; defaults to 10000 (square metres in a metre-based CRS).
-        markov_seamline_mesh_min_triangle_angle: Minimum triangle angle in degrees, from 0 to 30; defaults to 20. Input boundary angles can be smaller; 0 disables the angle constraint.
+        markov_seamline_mesh_max_edge_length_curve: Distance/maximum-edge-length points joined by straight segments with constant endpoint extensions, in projected CRS units. None uses [[0,20],[100,20],[400,200],[500,200]].
         markov_seamline_quadtree_max_images_per_leaf: Positive label-count target for quadtree leaves; defaults to 16.
         markov_seamline_quadtree_overlap: Child-block overlap fraction in (0, 0.5); defaults to 0.1.
         markov_seamline_quadtree_max_depth: Nonnegative quadtree subdivision limit; defaults to 8.
@@ -833,8 +831,7 @@ def pipeline(
                     edge_variables_weights_gsds_bands=markov_seamline_edge_variables_weights_gsds_bands,
                     foreground_path=markov_seamline_foreground_path,
                     foreground_layer=markov_seamline_foreground_layer,
-                    mesh_max_triangle_area=markov_seamline_mesh_max_triangle_area,
-                    mesh_min_triangle_angle=markov_seamline_mesh_min_triangle_angle,
+                    mesh_max_edge_length_curve=markov_seamline_mesh_max_edge_length_curve,
                     quadtree_max_images_per_leaf=markov_seamline_quadtree_max_images_per_leaf,
                     quadtree_overlap=markov_seamline_quadtree_overlap,
                     quadtree_max_depth=markov_seamline_quadtree_max_depth,

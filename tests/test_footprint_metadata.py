@@ -115,7 +115,7 @@ def test_csv_metadata_drives_markov_image_quality(tmp_path, images, metadata):
         input_polygons=source,
         image_rank_function="{quality_score} - {cloud_cover}",
         edge_variables_weights_gsds_bands=[],
-        mesh_max_triangle_area=8.0,
+        mesh_max_edge_length_curve=[[0, 4]],
     )
     ranked = gpd.read_file(result, layer="seamlines").set_index("image")
     assert ranked.loc["scene_1", "quality_score"] == 85

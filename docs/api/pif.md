@@ -39,6 +39,13 @@ skip option is disabled. Skipped pairs are omitted from saved overlap statistics
 and images without a usable neighbor retain identity corrections. A model still
 requires at least one usable pair overall. I/O and unrelated errors still raise.
 
+Pairs with disjoint extents, touching edges, or an overlap that rounds to zero
+pixels are always skipped before cropping or matching. Reference crops follow
+the installed GDAL version's pixel-window rounding, including its boundary
+tolerance; valid one-pixel windows are retained. This check needs no parameter
+and also applies when `skip_overlap_when_not_enough_matches=False`. GDAL I/O,
+projection, and other processing failures still raise.
+
 These pair quotas are separate from `pif_max_samples` / `pif_min_samples`,
 which still count **stable PIF pixels** after neighborhood and spectral
 filtering. More matched pairs do not guarantee enough stable pixels.

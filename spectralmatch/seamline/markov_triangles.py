@@ -16,7 +16,6 @@ from shapely import (
     contains_xy,
     intersects_xy,
     set_precision,
-    constrained_delaunay_triangles,
 )
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import unary_union
@@ -26,10 +25,6 @@ try:
     import maxflow
 except ImportError:
     maxflow = None
-try:
-    from igl.triangle import triangulate as _triangle_triangulate
-except ImportError:
-    _triangle_triangulate = None
 
 from .footprints import _polygon_parts
 from .weighted_seamline import (
@@ -42,7 +37,8 @@ from ..utils_logging import _print_line
 _LAPLACIAN_VARIABLES = {"laplacian_difference", "laplacian_magnitude"}
 
 
-_MAX_MESH_TRIANGLES = 1_000_000
+# Bound memory independently of the requested edge-length profile.
+_MAX_ADAPTIVE_FACES = 3_000_000
 
 
 def _geometry_roundoff(geometry):
@@ -50,151 +46,14 @@ def _geometry_roundoff(geometry):
     return 32 * np.spacing(max(1.0, *map(abs, geometry.bounds)))
 
 
-def _triangulate_polygon(polygon, max_area, min_angle, precision=None):
-    """Refine a polygon with Triangle, preserving its exterior and all holes."""
-    precision = _geometry_roundoff(polygon) if precision is None else precision
-    # Drop only redundant collinear vertices, without approximating the outline.
-    # Overlay can introduce almost coincident backtracking segments. Collapse
-    # only coordinate-roundoff artifacts before passing a PSLG to Triangle.
-    if polygon.area <= _geometry_roundoff(polygon) * polygon.length * 8:
-        # Preserve overlay slivers, but do not try to fit millions of quality
-        # triangles across a width comparable to coordinate roundoff.
-        return list(constrained_delaunay_triangles(polygon).geoms)
-    polygon = set_precision(polygon, precision)
-    if polygon.is_empty:
-        return []
-    if polygon.geom_type != "Polygon":
-        return [
-            face
-            for part in _polygon_parts(polygon)
-            for face in _triangulate_polygon(part, max_area, min_angle, precision)
-        ]
-    polygon = polygon.simplify(0, preserve_topology=True)
-    # A triangular constrained cell already satisfies all attainable angle
-    # constraints: its three corner angles are imposed by the input boundary.
-    # Avoid refining roundoff-width slivers created by overlay intersections.
-    if (
-        not polygon.interiors
-        and len(polygon.exterior.coords) == 4
-        and polygon.area <= max_area
-    ):
-        return [polygon]
-    vertices, segments, holes = [], [], []
-    vertex_ids = {}
-    for ring in [polygon.exterior, *polygon.interiors]:
-        ids = []
-        for coordinate in list(ring.coords)[:-1]:
-            if coordinate not in vertex_ids:
-                vertex_ids[coordinate] = len(vertices)
-                vertices.append(coordinate)
-            ids.append(vertex_ids[coordinate])
-        segments.extend((ids[i], ids[(i + 1) % len(ids)]) for i in range(len(ids)))
-    for ring in polygon.interiors:
-        point = Polygon(ring).representative_point()
-        holes.append((point.x, point.y))
-    if len(vertices) > _MAX_MESH_TRIANGLES:
-        raise ValueError("Footprint boundary exceeds the mesh vertex limit.")
-    # Local coordinates improve refinement precision for large projected offsets.
-    origin = np.asarray(polygon.bounds[:2])
-    points = np.asarray(vertices, dtype=float) - origin
-    hole_points = np.asarray(holes, dtype=float).reshape(-1, 2) - origin
-    # Triangle does not parse scientific notation in numeric switches.
-    area_flag = np.format_float_positional(float(max_area), trim="-")
-    angle_flag = np.format_float_positional(float(min_angle), trim="-")
-    refined, indices, _, _, _ = _triangle_triangulate(
-        points,
-        np.asarray(segments, dtype=np.int64),
-        hole_points,
-        flags=f"q{angle_flag}a{area_flag}QS{_MAX_MESH_TRIANGLES // 2}",
-    )
-    if len(refined) - len(vertices) >= _MAX_MESH_TRIANGLES // 2:
-        raise ValueError(
-            "Triangle refinement reached the vertex limit; increase "
-            "mesh_max_triangle_area or reduce mesh_min_triangle_angle."
-        )
-    faces = [
-        set_precision(Polygon(coords), precision)
-        for coords in (refined + origin)[indices]
-    ]
-    faces = [face for face in faces if not face.is_empty]
-    if not faces or len(faces) > _MAX_MESH_TRIANGLES:
-        raise ValueError("Mesh exceeds triangle limit; increase mesh_max_triangle_area.")
-    if any(face.area > max_area * (1 + 1e-8) for face in faces):
-        raise ValueError(
-            "Triangle refinement could not meet mesh_max_triangle_area within the vertex limit."
-        )
-    return faces
+def _mesh(coverages, edge_length_curve=None, boundary_reference=None, progress=None):
+    """Mesh overlap choices by edge length; directly assign single-source regions."""
+    from ._adaptive_mesh import adaptive_mesh, validate_edge_curve
 
-
-def _mesh(coverages, max_area, min_angle=20):
-    """Mesh the coverage union; split internal boundaries only for unowned faces.
-
-    An image is eligible only when it covers the entire face. Other images may
-    partially cover that face without introducing additional mesh constraints.
-    """
-    extent = unary_union(coverages)
-    precision = _geometry_roundoff(extent)
-    coverages = [set_precision(coverage, precision) for coverage in coverages]
-    extent = unary_union(coverages)
-    if extent.area / max_area > _MAX_MESH_TRIANGLES:
-        raise ValueError("Mesh exceeds triangle limit; increase mesh_max_triangle_area.")
-    tree = STRtree(coverages)
-    faces, visibility = [], []
-
-    def owners(face):
-        possible = tree.query(face)
-        # Robust to coordinate roundoff at shared boundaries; never substitute
-        # a centroid test for whole-face coverage.
-        tolerance = precision * face.length
-        return np.asarray(
-            [
-                index for index in possible
-                if coverages[index].covers(face)
-                or face.difference(coverages[index]).area <= tolerance
-            ],
-            dtype=int,
-        )
-
-    def append(face, eligible):
-        if face.area > max_area * (1 + 1e-8):
-            raise ValueError("Refined face exceeds mesh_max_triangle_area.")
-        visible = np.zeros(len(coverages), dtype=bool)
-        visible[eligible] = True
-        faces.append(face)
-        visibility.append(visible)
-        if len(faces) > _MAX_MESH_TRIANGLES:
-            raise ValueError("Mesh exceeds triangle limit; increase mesh_max_triangle_area.")
-
-    for polygon in _polygon_parts(extent):
-        for face in _triangulate_polygon(polygon, max_area, min_angle, precision):
-            eligible = owners(face)
-            if len(eligible):
-                append(face, eligible)
-                continue
-            # Split only unowned faces, using polygon overlay rather than a
-            # separately noded line arrangement. Each piece retains the images
-            # whose intersection created it, including complete overlap choices.
-            cells = [(face, [])]
-            for index in sorted(tree.query(face, predicate="intersects")):
-                split = []
-                for cell, labels in cells:
-                    split.extend(
-                        (part, labels + [index])
-                        for part in _polygon_parts(cell.intersection(coverages[index]))
-                    )
-                    split.extend(
-                        (part, labels)
-                        for part in _polygon_parts(cell.difference(coverages[index]))
-                    )
-                cells = split
-            for cell, eligible in cells:
-                if not eligible:
-                    if cell.area <= _geometry_roundoff(cell) * cell.length * 8:
-                        continue  # Roundoff outside the union, never real coverage.
-                    raise ValueError("Cannot assign a complete source footprint to a mesh cell.")
-                for triangle in _triangulate_polygon(cell, max_area, min_angle, precision):
-                    append(triangle, np.union1d(eligible, owners(triangle)).astype(int))
-    return faces, np.asarray(visibility, dtype=bool)
+    curve = validate_edge_curve(edge_length_curve)
+    precision = _geometry_roundoff(unary_union(coverages))
+    return adaptive_mesh(coverages, curve, precision, _MAX_ADAPTIVE_FACES,
+                         boundary_reference, progress)
 
 
 def _adjacency(faces):
@@ -204,9 +63,16 @@ def _adjacency(faces):
     edges, segments = [], []
     for a, b in pairs[pairs[:, 0] < pairs[:, 1]]:
         shared = faces[a].intersection(faces[b])
-        if shared.geom_type == "LineString" and shared.length > 0:
-            edges.append((a, b))
-            segments.append(shared)
+        # A forced (single-source) region in the adaptive mesh may have holes
+        # and meet a triangle along several disjoint edges. Keep every edge.
+        pending = [shared]
+        while pending:
+            part = pending.pop()
+            if part.geom_type == "LineString" and part.length > 0:
+                edges.append((a, b))
+                segments.append(part)
+            elif part.geom_type in {"MultiLineString", "GeometryCollection"}:
+                pending.extend(part.geoms)
     return np.asarray(edges, dtype=int).reshape(-1, 2), segments
 
 
@@ -436,6 +302,20 @@ def _sources(frame, image_field_name, specification):
     )
 
 
+def _pixel_coordinates(transform, coordinates):
+    """Invert the affine transform after removing its large map-space origin.
+
+    Applying the inverse offset to absolute map coordinates can round a point
+    just inside a valid pixel onto the adjacent NoData pixel at its boundary.
+    """
+    inverse = gdal.InvGeoTransform(transform)
+    if inverse is None:
+        raise ValueError("Raster requires an invertible geotransform.")
+    x = coordinates[:, 0] - transform[0]
+    y = coordinates[:, 1] - transform[3]
+    return inverse[1] * x + inverse[2] * y, inverse[4] * x + inverse[5] * y
+
+
 class _RasterSampler:
     """Cache GDAL average-resampled VRTs and bounded pixel windows for one optimization node."""
 
@@ -470,10 +350,7 @@ class _RasterSampler:
                 )
             )
         dataset = self.datasets[key]
-        inverse = gdal.InvGeoTransform(dataset.GetGeoTransform())
-        x, y = coordinates.T
-        col = inverse[0] + inverse[1] * x + inverse[2] * y
-        row = inverse[3] + inverse[4] * x + inverse[5] * y
+        col, row = _pixel_coordinates(dataset.GetGeoTransform(), coordinates)
         for values, size in [(col, dataset.RasterXSize), (row, dataset.RasterYSize)]:
             values[np.isclose(values, size, rtol=0, atol=1e-7)] = size - 1e-7
             values[np.isclose(values, 0, rtol=0, atol=1e-7)] = 0
@@ -536,7 +413,17 @@ def _laplacian(candidate, paths, coordinates, bands, gsd, sampler):
             continue
         points = stencil[selected]
         values = sampler.sample(paths[name], points, bands, gsd, native_fallback=True)
-        boundary = ~contains_xy(geometry, *points.T)
+        # Overlay and pixel-coordinate roundoff can put a boundary point a few
+        # ulps inside the polygon. Retry only invalid samples within that tiny
+        # tolerance; real interior NoData must still fail, and valid bands stay
+        # unchanged. Do not scale this tolerance with the sampling GSD.
+        tolerance = 8 * _geometry_roundoff(geometry)
+        invalid = np.flatnonzero(~np.isfinite(values).all(axis=1))
+        boundary = np.zeros(len(points), dtype=bool)
+        if len(invalid):
+            boundary[invalid] = shapely.dwithin(
+                shapely.points(points[invalid]), geometry.boundary, tolerance
+            )
         for dx, dy in [
             (1, 0),
             (-1, 0),
@@ -550,7 +437,7 @@ def _laplacian(candidate, paths, coordinates, bands, gsd, sampler):
             missing = boundary & ~np.isfinite(values).all(axis=1)
             if not missing.any():
                 break
-            inward = points[missing] + np.array([dx, dy]) * gsd * 1e-6
+            inward = points[missing] + np.array([dx, dy]) * (2 * tolerance)
             inside = contains_xy(geometry, *inward.T)
             indices = np.flatnonzero(missing)[inside]
             values[indices] = np.where(
@@ -564,9 +451,17 @@ def _laplacian(candidate, paths, coordinates, bands, gsd, sampler):
         covered[selected] = True
     pixels = pixels.reshape(len(coordinates), 5, len(bands))
     centers = pixels[:, 0]
-    if np.any(covered[::5] & ~np.isfinite(centers).all(axis=1)):
+    invalid = np.flatnonzero(covered[::5] & ~np.isfinite(centers).all(axis=1))
+    if len(invalid):
+        x, y = map(float, coordinates[invalid[0]])
+        source = next(
+            paths[name] for name, geometry in candidate.items()
+            if geometry.intersects(shapely.Point(x, y))
+        )
         raise ValueError(
-            "A footprint includes nodata or nonfinite raster samples; regenerate valid-data footprints for the selected bands."
+            "A footprint includes nodata or nonfinite raster samples: "
+            f"input={source}, x={x!r}, y={y!r}, bands={list(bands)}, gsd={gsd!r}. "
+            "Check valid-data footprints for the selected bands."
         )
     centers = np.nan_to_num(centers, nan=0)
     neighbors = np.where(np.isfinite(pixels[:, 1:]), pixels[:, 1:], centers[:, None])
@@ -859,7 +754,12 @@ def _triangle_centroids(faces):
     """Use vertex means for triangles, avoiding cancellation in overlay slivers."""
     coordinates = shapely.get_coordinates(faces)
     if len(coordinates) != 4 * len(faces):
-        return shapely.get_coordinates(shapely.centroid(faces))
+        result = shapely.get_coordinates(shapely.centroid(faces))
+        triangles = shapely.get_num_coordinates(faces) == 4
+        vertices = shapely.get_coordinates(np.asarray(faces, dtype=object)[triangles]).reshape(-1, 4, 2)[:, :3]
+        origin = vertices[:, 0]
+        result[triangles] = origin + ((vertices[:, 1]-origin) + (vertices[:, 2]-origin))/3
+        return result
     vertices = coordinates.reshape(-1, 4, 2)[:, :3]
     origin = vertices[:, 0]
     return origin + ((vertices[:, 1] - origin) + (vertices[:, 2] - origin)) / 3
@@ -904,8 +804,11 @@ def _triangle_rank_unaries(faces, visible, candidates, components, allowed, rank
     areas = shapely.area(faces) if "triangle_area" in statistics.values() else None
     unary = np.zeros(allowed.shape)
     multiplier = -weight if ranking["descending"] else weight
+    variable = allowed.sum(axis=1)[components] > 1
     for label, candidate in enumerate(candidates):
-        eligible = np.flatnonzero(visible[:, label] & allowed[components, label])
+        # Fixed regions contribute only a constant. Their polygon centroids may
+        # lie outside a concave source; no source lookup or score is needed.
+        eligible = np.flatnonzero(variable & visible[:, label] & allowed[components, label])
         if not len(eligible):
             continue
         # A child mosaic contributes the original image at the triangle centroid,
@@ -949,8 +852,6 @@ def _triangle_rank_unaries(faces, visible, candidates, components, allowed, rank
 def _solve_node(
     candidates,
     paths,
-    mesh_max_triangle_area,
-    mesh_min_triangle_angle,
     terms,
     foreground,
     quality,
@@ -959,6 +860,8 @@ def _solve_node(
     max_iterations,
     debug_logs,
     triangle_ranking=None,
+    mesh_max_edge_length_curve=None,
+    mesh_boundary_reference=None,
 ):
     """Optimize triangle labels with raster edge costs, protected regions and image ranking."""
     if len(candidates) == 1:
@@ -974,8 +877,9 @@ def _solve_node(
 
     progress(f"building mesh for {len(candidates)} candidate images/mosaics")
     coverages = [unary_union(list(candidate.values())) for candidate in candidates]
-    faces, visible = _mesh(coverages, mesh_max_triangle_area, mesh_min_triangle_angle)
-    progress(f"{len(faces)} triangles; finding shared edges")
+    faces, visible = _mesh(coverages, mesh_max_edge_length_curve,
+                           mesh_boundary_reference, progress if debug_logs else None)
+    progress(f"{len(faces)} faces ({int((visible.sum(axis=1) > 1).sum())} shared triangles); finding shared edges")
     edges, segments = _adjacency(faces)
     progress(f"{len(edges)} shared edges; applying constraints and image quality")
     blocked = np.array(

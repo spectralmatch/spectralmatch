@@ -18,6 +18,7 @@ from ..handlers import _check_raster_requirements, _resolve_nodata_value, _resol
 from ..match.global_regression import _solve_pif_global_model
 from ..types_and_validation import Universal, JointCoregistration
 from ..overlap_sampling import InsufficientTieSamples
+from ..overlap_windows import _reference_overlap_window
 from ..utils import _get_gdal_bounds, _set_gdal_cache, _set_gdal_workers
 from ..utils_multiprocessing import _run_image_tasks, _get_executor, _resolve_parallel_config
 
@@ -492,7 +493,7 @@ def _calculate_pair_pif_stats(
             tmpdir,
         )
         if overlap is None:
-            _print_line(f"Skipping overlap {reference_name} <-> {sensed_name}: no shared extent.")
+            _print_line(f"Skipping overlap {reference_name} <-> {sensed_name}: no shared extent or usable reference pixels.")
             return {}, {}
         ref_vrt, sensed_vrt, width, height, gt, projection = overlap
 
@@ -756,7 +757,10 @@ def _build_overlap_vrts(
 
     ref_ds = gdal.Open(reference_path, gdal.GA_ReadOnly)
     projection = ref_ds.GetProjectionRef()
+    window = _reference_overlap_window(ref_ds, (x_min, y_min, x_max, y_max))
     ref_ds = None
+    if window is None:
+        return None
 
     ref_vrt = os.path.join(tmpdir, "reference_overlap.vrt")
     sensed_vrt = os.path.join(tmpdir, "sensed_overlap.vrt")
@@ -765,7 +769,7 @@ def _build_overlap_vrts(
         reference_path,
         options=gdal.TranslateOptions(
             format="VRT",
-            projWin=[x_min, y_max, x_max, y_min],
+            srcWin=window,
             callback=gdal_progress("Writing raster"),
         ),
     )
@@ -774,6 +778,8 @@ def _build_overlap_vrts(
     width, height = ref_crop.RasterXSize, ref_crop.RasterYSize
     gt = ref_crop.GetGeoTransform()
     ref_crop = None
+    if width <= 0 or height <= 0:
+        return None
     right, bottom = gdal.ApplyGeoTransform(gt, width, height)
 
     sensed_warp = gdal.Warp(
@@ -802,6 +808,8 @@ def _build_overlap_vrts(
     gt = ref_overlap.GetGeoTransform()
     ref_overlap = None
     sensed_overlap = None
+    if width <= 0 or height <= 0:
+        return None
     return ref_vrt, sensed_vrt, width, height, gt, projection
 
 

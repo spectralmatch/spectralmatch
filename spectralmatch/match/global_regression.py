@@ -16,6 +16,7 @@ from numpy import ndarray
 from scipy.optimize import least_squares
 
 from ..handlers import _existing_outputs_are_reusable
+from ..overlap_windows import _reference_overlap_window
 from ..utils_logging import _report_image_result
 from ..utils import _create_masked_vrt, _create_masked_vrts, _resolve_window_size, _get_valid_count
 
@@ -763,7 +764,6 @@ def _overlap_stats_from_masked_images(
     proj_i = ds_i_full.GetProjectionRef()
     gt_i = ds_i_full.GetGeoTransform()
     px_w_i, px_h_i = gt_i[1], abs(gt_i[5])
-    ds_i_full = None
 
     # Overlap bbox
     minx_i, miny_i, maxx_i, maxy_i = bound_i
@@ -773,6 +773,12 @@ def _overlap_stats_from_masked_images(
     y_min = max(miny_i, miny_j)
     y_max = min(maxy_i, maxy_j)
     if (x_min >= x_max) or (y_min >= y_max):
+        ds_i_full = None
+        return {name_i: {name_j: {}}, name_j: {name_i: {}}}
+    bounds = (x_min, y_min, x_max, y_max)
+    window = _reference_overlap_window(ds_i_full, bounds)
+    ds_i_full = None
+    if window is None:
         return {name_i: {name_j: {}}, name_j: {name_i: {}}}
 
     with tempfile.TemporaryDirectory(prefix="spectralmatch_adjust_") as tmpdir:
@@ -795,6 +801,9 @@ def _overlap_stats_from_masked_images(
         )
         if j_ds is None:
             raise RuntimeError("Warp failed for J when calculating overlap stats")
+        if j_ds.RasterXSize <= 0 or j_ds.RasterYSize <= 0:
+            j_ds = None
+            return {name_i: {name_j: {}}, name_j: {name_i: {}}}
         j_ds = None
 
         # I base
@@ -802,10 +811,13 @@ def _overlap_stats_from_masked_images(
         i_ds = gdal.Translate(
             i_base,
             input_image_path_i,
-            options=gdal.TranslateOptions(format="VRT", projWin=[x_min, y_max, x_max, y_min], callback=gdal_progress("Writing raster")),
+            options=gdal.TranslateOptions(format="VRT", srcWin=window, callback=gdal_progress("Writing raster")),
         )
         if i_ds is None:
             raise RuntimeError("Translate failed for I overlap")
+        if i_ds.RasterXSize <= 0 or i_ds.RasterYSize <= 0:
+            i_ds = None
+            return {name_i: {name_j: {}}, name_j: {name_i: {}}}
         i_ds = None
 
         # Overlap size
