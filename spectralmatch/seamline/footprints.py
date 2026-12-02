@@ -386,6 +386,41 @@ def _polygon_parts(geometry):
     ]
 
 
+def _split_coverage_scenes(frame, image_field_name, source_inputs):
+    """Persist final connected coverage components without reading raster pixels.
+
+    Dissolve each source's final coverage before numbering: buffered pieces may
+    touch or overlap. Source paths identify invocation parents even if the input
+    list is reordered when this file is reused.
+    """
+    reserved = {"source_input", "source_image", "parent_scene_id", "component_index"}
+    if reserved.intersection(frame.columns) or image_field_name in reserved | {"scene_id"}:
+        raise ValueError("Split footprint fields conflict with reserved scene provenance fields")
+    rows = []
+    for source_image, source_input in source_inputs.items():
+        selected = frame[frame[image_field_name] == source_image]
+        if selected.empty:
+            continue
+        if selected.image_path.nunique() != 1:
+            raise ValueError(f"Conflicting source raster paths for {source_image}")
+        parts = sorted(_polygon_parts(unary_union(selected.geometry)),
+                       key=lambda part: (*part.bounds, part.wkb_hex))
+        for index, geometry in enumerate(parts, 1):
+            # Components can have different ranking scores. Keep attributes from
+            # the first contributing feature, not an unrelated source component.
+            contributors = selected[[part.intersection(geometry).area > 0 for part in selected.geometry]]
+            attributes = contributors.iloc[0].drop(frame.geometry.name).to_dict()
+            parent_id = attributes.get("scene_id", source_image)
+            scene_id = f"{source_image}_coverage_{index}"
+            rows.append({**attributes, image_field_name: scene_id, "scene_id": scene_id,
+                         "parent_scene_id": parent_id, "source_image": source_image,
+                         "source_input": os.path.abspath(source_input), "component_index": index,
+                         frame.geometry.name: geometry})
+    columns = list(dict.fromkeys([*frame.columns, "scene_id", "parent_scene_id",
+                                 "source_image", "source_input", "component_index"]))
+    return gpd.GeoDataFrame(rows, columns=columns, geometry=frame.geometry.name, crs=frame.crs)
+
+
 def _read_polygons(path, input_layer=None, image_field_name=None):
     """Read valid polygon features with a CRS and optional image identifiers."""
     frame = gpd.read_file(path, **({"layer": input_layer} if input_layer else {}))

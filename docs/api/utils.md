@@ -4,26 +4,38 @@ when adjacent clipped images use different raster grids. Set
 `include_touched_pixels=False` for strict pixel-center masking. Original source
 NoData remains excluded.
 
-Set `seperate_multipolygons=True` in `mask_rasters` to export disconnected
-retained mask polygons as independent cropped rasters. Output bases such as
-`scene_Mask.tif` become `scene_Mask_1.tif`, `scene_Mask_2.tif`, etc.; numbering
-restarts for each input and sorts by polygon bounds. The default is `False`.
-Overlapping mask features are dissolved, holes remain masked, and exclude masks
-split the remaining raster area. Components outside the raster are omitted.
+Split coverage with `create_footprints(..., seperate_multipolygons=True)`.
+The saved GeoPackage contains one polygon per connected component after final
+coverage is dissolved per source. Stable image and scene IDs use
+`<source>_coverage_1`, `<source>_coverage_2`, etc., sorted by bounds. Holes remain
+masked. The rows retain the parent raster path, source input and parent scene ID.
+Splitting saved vectors does not read raster pixels.
 
-The returned flat list contains the actual numbered paths; the unnumbered base
-is not written. `resume_from_outputs` checks each numbered file independently.
-Use `mask_rasters_seperate_multipolygons=True` with `pipeline`.
+Pass each row's `image_path` as a masking input, its `scene_id` in `image_ids`,
+and an explicit destination for that child. Inputs may repeat when children
+share a raster. `image_ids` selects an exact unique row from the field in
+`vector_mask`; missing or duplicate IDs raise an error. Masking produces one
+output per input and `resume_from_outputs` checks those explicit files.
 
 ```python
-from spectralmatch import mask_rasters
+import geopandas
+from spectralmatch import create_footprints, mask_rasters
 
-pieces = mask_rasters(
-    input_images=["scene.tif"],
-    output_images=["scene_Mask.tif"],
-    vector_mask=("include", "coverage.gpkg", "image"),
+coverage = create_footprints(
+    saved_vectors, "coverage.gpkg", footprint_source="vector_bounds",
     seperate_multipolygons=True,
 )
+rows = geopandas.read_file(coverage)
+outputs = mask_rasters(
+    rows.image_path.tolist(),
+    [f"cropped/{scene_id}.tif" for scene_id in rows.scene_id],
+    vector_mask=("include", coverage, "scene_id"),
+    image_ids=rows.scene_id.tolist(),
+    resume_from_outputs="validate",
+)
 ```
+
+The old `mask_rasters.seperate_multipolygons` and
+`pipeline.mask_rasters_seperate_multipolygons` arguments have been removed.
 
 ::: spectralmatch.utils

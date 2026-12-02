@@ -78,6 +78,7 @@ class Seamline:
         min_polygon_area: float | None = 1.0,
         do_postprocess_footprints: bool = False,
         postprocess_footprints_params: dict | None = None,
+        seperate_multipolygons: bool = False,
         image_threads: Universal.Threads = None,
         concurrent_processing_backend: Universal.ConcurrentProcessingBackend = "process_pool",
         dask_scheduler: Universal.DaskScheduler = None,
@@ -115,6 +116,7 @@ class Seamline:
             min_polygon_area (float | None, optional): Minimum individual owned polygon area in square metres, applied before buffering when coverage controls are used. Pieces smaller than this are removed; None disables filtering. Defaults to 1.0. Raw footprints without coverage controls are unchanged.
             do_postprocess_footprints (bool, optional): Clean each unbuffered owned piece with postprocess_footprints before assigning it and updating gap ranking. Removed areas remain available to later candidates. Defaults to False.
             postprocess_footprints_params (dict | None, optional): Keyword arguments forwarded to postprocess_footprints without overriding its defaults. Input/output paths are managed internally. None or {} uses all of that function's defaults. Cleanup runs before the overlap margin, not after final source clipping.
+            seperate_multipolygons (bool, optional): Dissolve each source's final coverage and save one row per connected polygon, ordered by bounds. Child image and scene_id values are <source>_coverage_<number>; source_input, source_image, image_path, parent_scene_id and component_index preserve provenance. Does not crop rasters. Defaults to False.
             extrude_distance (float, optional): Nonnegative buffer around owned coverage in projected output CRS units, clipped to the original footprint. Only connected components containing original owned area are retained, so growth cannot add detached islands. Extends beneath other images and beyond the outline; empty owners are omitted. Defaults to 0.0.
             image_threads (Literal["cpu"] | int | None, optional): Parallelism for per-image operations; "cpu" uses all CPU cores, an integer sets the worker count, and None disables local parallelism. Local GDAL workers use threads. Defaults to None.
             concurrent_processing_backend (Literal["process_pool", "dask"], optional): Use the local execution backend or an existing Dask cluster; local raster polygonization uses threads under the "process_pool" setting. Defaults to "process_pool".
@@ -137,6 +139,8 @@ class Seamline:
             raise ValueError("band must be a positive integer.")
         if not isinstance(eight_connected, bool):
             raise ValueError("eight_connected must be a bool.")
+        if not isinstance(seperate_multipolygons, bool):
+            raise ValueError("seperate_multipolygons must be a boolean.")
         if footprint_source not in {"calculate_bounds", "metadata", "vector_bounds"}:
             raise ValueError("footprint_source must be 'calculate_bounds', 'metadata', or 'vector_bounds'.")
         vector_paths = []
@@ -197,7 +201,7 @@ class Seamline:
             )
         if _footprint_output_is_reusable(
             output_polygons,
-            resume_mode="no" if coverage_requested else resume_from_outputs,
+            resume_mode="no" if coverage_requested or seperate_multipolygons else resume_from_outputs,
             debug_logs=debug_logs,
             step_name="create_footprints",
             output_layer=output_layer,
@@ -254,7 +258,7 @@ class Seamline:
             }
             with ExitStack() as stack:
                 working_path = output_polygons
-                if coverage_requested:
+                if coverage_requested or seperate_multipolygons:
                     parent = os.path.dirname(os.path.abspath(output_polygons))
                     os.makedirs(parent, exist_ok=True)
                     workdir = stack.enter_context(TemporaryDirectory(prefix=".coverage-", dir=parent))
@@ -287,16 +291,21 @@ class Seamline:
                         dask_scheduler=dask_scheduler, result_callback=commit,
                         collect_results=False,
                     )
-                if coverage_requested:
-                    coverage = _footprints._coverage_polygons(
-                        gpd.read_file(working_path, layer=output_layer), image_field_name,
-                        outline_path=outline_path, outline_layer=outline_layer,
-                        image_rank_function=image_rank_function,
-                        image_rank_descending=image_rank_descending, extrude_distance=extrude_distance,
-                        min_polygon_area=min_polygon_area,
-                        do_postprocess_footprints=do_postprocess_footprints,
-                        postprocess_footprints_params=postprocess_footprints_params,
-                    )
+                if coverage_requested or seperate_multipolygons:
+                    coverage = gpd.read_file(working_path, layer=output_layer)
+                    if coverage_requested:
+                        coverage = _footprints._coverage_polygons(
+                            coverage, image_field_name,
+                            outline_path=outline_path, outline_layer=outline_layer,
+                            image_rank_function=image_rank_function,
+                            image_rank_descending=image_rank_descending, extrude_distance=extrude_distance,
+                            min_polygon_area=min_polygon_area,
+                            do_postprocess_footprints=do_postprocess_footprints,
+                            postprocess_footprints_params=postprocess_footprints_params,
+                        )
+                    if seperate_multipolygons:
+                        coverage = _footprints._split_coverage_scenes(
+                            coverage, image_field_name, dict(zip(names, paths)))
                     destination = os.path.join(workdir, "coverage.gpkg")
                     coverage.to_file(destination, layer=output_layer, driver="GPKG", index=False)
                     os.replace(destination, output_polygons)

@@ -847,7 +847,7 @@ def mask_rasters(
     custom_nodata_value: Universal.CustomNodataValue = None,
     resume_from_outputs: Literal["no", "yes", "validate"] = "no",
     *,
-    seperate_multipolygons: bool = False,
+    image_ids: list[str] | None = None,
     executor=None,
     validity_writing_postfix: str | None = None,
     compression: bool = True,
@@ -869,11 +869,11 @@ def mask_rasters(
         dask_scheduler: Existing Dask scheduler as ("file", path) or ("address", address).
         include_touched_pixels (bool, optional): Defaults to True, using all pixels touched by the cutline to help prevent sparse gaps when merging adjacent clips on differing raster grids. Set False for pixel-center masking; source NoData remains excluded.
         custom_nodata_value (float | int | None, optional): Overrides detected NoData value. Defaults to None.
-        seperate_multipolygons (bool): If True, dissolve the selected mask, clip it to each raster, and export each disconnected retained polygon separately. Output stems receive _1, _2, etc., ordered by polygon bounds, restarting for each input. Holes stay masked. Exclude masks split the remaining area; absent/missing masks export the whole raster as _1. Defaults to False.
-        resume_from_outputs: Reuse numbered files individually when splitting.
+        image_ids (list[str] | None): One exact cutline field value per input, in input order. Requires an include vector_mask with a field name and exactly one polygon row per ID. This permits several child scenes to read the same source raster. None uses source-basename matching.
+        resume_from_outputs: Reuse each completed output individually.
 
     Returns:
-        list: Output image paths after masking, flattened in input and polygon order. With splitting enabled there may be zero, one or many files per input; the unnumbered base is not written.
+        list: One output image path per input, in input order. Scene splitting belongs to create_footprints.
     """
 
     _print_step_start("mask_rasters")
@@ -894,7 +894,6 @@ def mask_rasters(
     )
     UtilsValidation._validate_mask_rasters(
         include_touched_pixels=include_touched_pixels,
-        seperate_multipolygons=seperate_multipolygons,
     )
 
     input_image_paths = _resolve_paths(
@@ -907,7 +906,7 @@ def mask_rasters(
     )
     jobs = _mask_raster_jobs(
         input_image_paths, output_image_paths, vector_mask,
-        seperate_multipolygons=seperate_multipolygons,
+        image_ids=image_ids,
     )
     output_image_paths = [job[1] for job in jobs]
     reusable_output_paths = _resolve_reusable_output_paths(
@@ -1039,61 +1038,39 @@ def _mask_raster_process_image(
         result = None
 
 
-def _mask_raster_jobs(input_paths, output_paths, vector_mask, *, seperate_multipolygons=False):
-    """Resolve actual destinations before reuse checks and executor submission."""
+def _mask_raster_jobs(input_paths, output_paths, vector_mask, *, image_ids=None):
+    """Resolve one destination and optional exact saved cutline per input."""
     if len(input_paths) != len(output_paths):
-        raise ValueError("mask_rasters requires one output base path per input image")
-    if not seperate_multipolygons:
-        return [(source, output, None) for source, output in zip(input_paths, output_paths)]
-    from shapely import from_wkb, to_wkt, union_all
-    from shapely.geometry import Polygon
-
-    def polygons(geometry):
-        if geometry.is_empty:
-            return []
-        if geometry.geom_type == "Polygon":
-            return [geometry]
-        return [p for child in getattr(geometry, "geoms", ()) for p in polygons(child)]
-
-    jobs = []
-    for source, output in zip(input_paths, output_paths):
-        raster = gdal.Open(source, gdal.GA_ReadOnly)
-        if raster is None:
-            raise RuntimeError(f"Could not open {source}")
-        transform, crs = raster.GetGeoTransform(), raster.GetProjectionRef()
-        width, height = raster.RasterXSize, raster.RasterYSize
-        footprint = Polygon([gdal.ApplyGeoTransform(transform, x, y)
-                             for x, y in [(0, 0), (width, 0), (width, height), (0, height)]])
-        raster = None
-        name = os.path.splitext(os.path.basename(source))[0]
-        mode, options = _resolve_cutline_options(vector_mask, name)
-        retained = footprint
-        if options:
-            vector = ogr.Open(options["cutlineDSName"])
-            layer = vector.GetLayer(0)
-            if options.get("cutlineWhere"):
-                layer.SetAttributeFilter(options["cutlineWhere"])
-            mask_crs = layer.GetSpatialRef()
-            mask_crs = mask_crs.ExportToWkt() if mask_crs else None
-            geometries = [from_wkb(bytes(feature.GetGeometryRef().ExportToWkb()))
-                          for feature in layer if feature.GetGeometryRef() is not None]
-            vector = None
-            mask = union_all(geometries)
-            if bool(mask_crs) != bool(crs):
-                raise ValueError("Splitting masks requires both raster and vector CRS, or neither")
-            if crs:
-                mask = gpd.GeoSeries([mask], crs=mask_crs).to_crs(crs).iloc[0]
-            retained = footprint.intersection(mask) if mode == "include" else footprint.difference(mask)
-        parts = sorted(polygons(retained), key=lambda p: (*p.bounds, p.wkb_hex))
-        stem, extension = os.path.splitext(output)
-        jobs.extend((source, f"{stem}_{i}{extension}", (to_wkt(polygon, rounding_precision=-1), crs))
-                    for i, polygon in enumerate(parts, 1))
-    destinations = [os.path.normcase(os.path.realpath(job[1])) for job in jobs]
+        raise ValueError("mask_rasters requires one output path per input image")
+    destinations = [os.path.normcase(os.path.realpath(path)) for path in output_paths]
     if len(destinations) != len(set(destinations)):
-        raise ValueError("Numbered mask output paths collide")
+        raise ValueError("Mask output paths collide")
     if set(destinations) & {os.path.normcase(os.path.realpath(p)) for p in input_paths}:
-        raise ValueError("Numbered mask output paths must differ from inputs")
-    return jobs
+        raise ValueError("Mask output paths must differ from inputs")
+    cutlines = [None] * len(input_paths)
+    if image_ids is not None:
+        if (not isinstance(image_ids, list) or len(image_ids) != len(input_paths)
+                or any(not isinstance(value, str) or not value.strip() for value in image_ids)
+                or len(set(image_ids)) != len(image_ids)):
+            raise ValueError("image_ids must contain one unique nonempty string per input")
+        if not vector_mask or len(vector_mask) != 3 or vector_mask[0] != "include":
+            raise ValueError("image_ids requires an include vector_mask with an ID field")
+        from shapely import to_wkt
+        frame = gpd.read_file(vector_mask[1])
+        field = vector_mask[2]
+        if field not in frame or frame.crs is None:
+            raise ValueError("Saved cutlines must have the requested ID field and a CRS")
+        cutlines = []
+        for image_id in image_ids:
+            rows = frame[frame[field] == image_id]
+            if len(rows) != 1:
+                raise ValueError(f"Expected exactly one saved cutline for {image_id}; found {len(rows)}")
+            geometry = rows.geometry.iloc[0]
+            if (geometry is None or geometry.is_empty or not geometry.is_valid
+                    or geometry.geom_type not in {"Polygon", "MultiPolygon"}):
+                raise ValueError(f"Invalid saved cutline for {image_id}")
+            cutlines.append((to_wkt(geometry, rounding_precision=-1), frame.crs.to_wkt()))
+    return list(zip(input_paths, output_paths, cutlines))
 
 
 def _create_masked_vrt(
