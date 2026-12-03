@@ -91,36 +91,38 @@ class _SpatialModel:
         row, col = grid.coordinates(x, y)
         r, c = row.astype(np.int64), col.astype(np.int64)
         ty, tx = row-r, col-c
-        ids = np.stack([rr*grid.cols+cc for rr in (r, np.minimum(r+1, grid.rows-1))
-                        for cc in (c, np.minimum(c+1, grid.cols-1))])
-        nodes, inverse = np.unique(ids.ravel(), return_inverse=True)
-        inverse = inverse.reshape(ids.shape)
-        points = np.column_stack(np.divmod(nodes, grid.cols))
-        count = min(4, self.tree.n)
-        distance, near = self.tree.query(points, k=list(range(1, count+1)))
-        weights = self.reliability[near]/(.12+distance**2)
-        weights /= weights.sum(axis=1, keepdims=True)
         factors = ((1-ty)*(1-tx), (1-ty)*tx, ty*(1-tx), ty*tx)
+
+        if self.tree.n > 1:
+            nodes, corners = self._grid_nodes(r, c, grid)
+            points = np.column_stack(np.divmod(nodes, grid.cols))
+            count = min(4, self.tree.n)
+            distance, near = self.tree.query(points, k=list(range(1, count+1)))
+            weights = self.reliability[near]/(.12+distance**2)
+            weights /= weights.sum(axis=1, keepdims=True)
 
         def band_transfer(b):
             q, curves = self.bands[b]
+            v = values[:, b]
+            if self.tree.n == 1:
+                # All corners use the same curve. Retain the bilinear sum's rounding
+                # because the result can become a reference for another scene.
+                mapped = _transfer_values(v, q, curves[0])
+                return sum(weight*mapped for weight in factors)
+
             table = np.zeros((len(nodes), len(q)))
             for k in range(count):
                 table += curves[near[:, k]]*weights[:, k, None]
-            v = values[:, b]
-            if len(q) > 1:
-                hi = np.searchsorted(q, v, side='right').clip(1, len(q)-1)
-                lo = hi-1
-                fraction = np.clip((v-q[lo])/(q[hi]-q[lo]), 0, 1)
-                low_tail, high_tail = _tail_slopes(q, table)
-                below, above = np.minimum(v-q[0], 0), np.maximum(v-q[-1], 0)
+            if len(q) == 1:
+                return sum(weight*table[node, 0] for node, weight in zip(corners, factors))
+
+            lo, hi, fraction, below, above = _intensity_positions(v, q)
+            low_tail, high_tail = _tail_slopes(q, table)
             out = np.zeros(len(v))
-            for node, weight in zip(inverse, factors):
-                if len(q) == 1:
-                    mapped = table[node, 0]
-                else:
-                    mapped = table[node, lo] + fraction*(table[node, hi]-table[node, lo])
-                    mapped += low_tail[node]*below + high_tail[node]*above
+            for node, weight in zip(corners, factors):
+                left = table[node, lo]
+                mapped = left + fraction*(table[node, hi]-left)
+                mapped += low_tail[node]*below + high_tail[node]*above
                 out += weight*mapped
             return out
 
@@ -128,15 +130,51 @@ class _SpatialModel:
         return np.column_stack(list(pool.map(band_transfer, bands)) if pool else
                                [band_transfer(b) for b in bands])
 
+    @staticmethod
+    def _grid_nodes(r, c, grid):
+        r1, c1 = np.minimum(r+1, grid.rows-1), np.minimum(c+1, grid.cols-1)
+        if r.size:
+            top, left = r.min(), c.min()
+            height, width = r1.max()-top+1, c1.max()-left+1
+            # Tile-sized windows usually touch only a few nodes. Index that rectangle
+            # directly. Bound its size for sparse samples and unusually fine grids.
+            if int(width)*int(height) <= min(256, 4*r.size):
+                rows, cols = np.divmod(np.arange(height*width), width)
+                nodes = (rows+top)*grid.cols + cols+left
+                corners = tuple((rr-top)*width+(cc-left) for rr in (r,r1) for cc in (c,c1))
+                return nodes, corners
+        ids = np.stack([rr*grid.cols+cc for rr in (r,r1) for cc in (c,c1)])
+        nodes, inverse = np.unique(ids, return_inverse=True)
+        return nodes, inverse.reshape(ids.shape)
 
-def _read_samples(view, window, xs, ys, footprint, nodata):
+
+def _intensity_positions(v, q):
+    hi = np.searchsorted(q, v, side='right').clip(1, len(q)-1)
+    lo = hi-1
+    fraction = np.clip((v-q[lo])/(q[hi]-q[lo]), 0, 1)
+    return lo, hi, fraction, np.minimum(v-q[0], 0), np.maximum(v-q[-1], 0)
+
+
+def _transfer_values(v, q, curve):
+    if len(q) == 1:
+        return curve[0]
+    lo, hi, fraction, below, above = _intensity_positions(v, q)
+    left = curve[lo]
+    low_tail, high_tail = _tail_slopes(q, curve)
+    mapped = left + fraction*(curve[hi]-left)
+    mapped += low_tail*below + high_tail*above
+    return mapped
+
+
+def _read_samples(view, window, valid, nodata):
+    if not valid.any():
+        return None
     dataset, exclusion = view
     a = dataset.ReadAsArray(*window).reshape(dataset.RasterCount, window[3], window[2])
-    valid = np.all(np.isfinite(a) & (a != nodata), axis=0)
-    valid &= intersects_xy(footprint, xs[None, :], ys[:, None])
+    valid &= np.all(np.isfinite(a) & (a != nodata), axis=0)
     if exclusion is not None:
         valid &= exclusion.GetRasterBand(exclusion.RasterCount).ReadAsArray(*window) == 0
-    return a, valid
+    return (a, valid) if valid.any() else None
 
 
 def _collect_cell(cell, views, grid, budget, nodata):
@@ -158,16 +196,19 @@ def _collect_cell(cell, views, grid, budget, nodata):
         window = x0+dx, y0+dy, w, h
         xs = gt[0]+(window[0]+np.arange(w)+.5)*gt[1]
         ys = gt[3]+(window[1]+np.arange(h)+.5)*gt[5]
-        source, valid = _read_samples(views[0][0], window, xs, ys, geom, nodata)
-        if not valid.any():
+        inside = intersects_xy(geom, xs[None, :], ys[:, None])
+        samples = _read_samples(views[0][0], window, inside, nodata)
+        if samples is None:
             continue
+        source, valid = samples
         target = np.zeros_like(source, dtype=np.float64)
         support = np.zeros((h,w), dtype=np.int32)
         for view, footprint, model in views[1:]:
-            a, mask = _read_samples(view, window, xs, ys, footprint, nodata)
-            mask &= valid
-            if not mask.any():
+            inside = valid & intersects_xy(footprint, xs[None, :], ys[:, None])
+            samples = _read_samples(view, window, inside, nodata)
+            if samples is None:
                 continue
+            a, mask = samples
             iy, ix = np.nonzero(mask)
             vals = a[:, iy, ix].T
             if model is not None:
@@ -201,7 +242,7 @@ def _fit_batch(specs, cells, grid, budget, nodata, dtype, vector_mask, iteration
     for path, footprint, model in specs:
         geometry = from_wkb(footprint)
         if geometry.intersects(covered):
-            view = _sampling_view(path, bounds, projection, w, h, dtype, vector_mask)
+            view = _sampling_view(path, bounds, projection, w, h, dtype, vector_mask, block_size=64)
             views.append((view, geometry, _SpatialModel(model) if model else None))
     results = []
     for r, c, piece in cells:
@@ -259,6 +300,24 @@ def _fit_scene(subject, parents, paths, shapes, models, grid, model_path, option
     return bool(fits)
 
 
+def _output_validity_masks(bands, nodata):
+    # Dataset.ReadAsArray preserves the native type for homogeneous bands.
+    # A generated integer NoData mask then repeats the comparison on the tile.
+    dtype = np.dtype(gdal_array.GDALTypeCodeToNumericTypeCode(bands[0].DataType))
+    exact_integer = (dtype.kind in 'iu' and dtype.itemsize <= 4 and
+                     np.iinfo(dtype).min <= nodata <= np.iinfo(dtype).max and
+                     int(nodata) == nodata and all(b.DataType == bands[0].DataType for b in bands))
+    masks = []
+    for i, band in enumerate(bands):
+        flags = band.GetMaskFlags()
+        if flags == gdal.GMF_ALL_VALID:
+            continue
+        if flags == gdal.GMF_NODATA and exact_integer and band.GetNoDataValue() == nodata:
+            continue
+        masks.append((i, band.GetMaskBand()))
+    return masks
+
+
 def _write_spatial(path, output, model_path, grid, dtype, nodata, window_size, save_as_cog,
                    scales, tile_thread_on, tile_thread_workers, debug_logs):
     from ..joint_coregistration.joint_coregistration import _output_creation_options
@@ -284,13 +343,14 @@ def _write_spatial(path, output, model_path, grid, dtype, nodata, window_size, s
         pool = (stack.enter_context(ThreadPoolExecutor(max_workers=min(bands, workers)))
                 if workers > 1 and bands > 1 else None)
         gt = source.GetGeoTransform()
-        masks = [source.GetRasterBand(b+1) for b in range(bands)]
+        source_bands = [source.GetRasterBand(b+1) for b in range(bands)]
+        masks = _output_validity_masks(source_bands, nodata)
         with gdal.GetDriverByName('GTiff').Create(dataset_path, w, h, bands, gdal.GetDataTypeByName(dtype),
                                                    options=raster_creation_options(options)) as dst:
             dst.SetGeoTransform(gt)
             dst.SetProjection(source.GetProjection())
             dst.SetMetadata(source.GetMetadata())
-            for b, band in enumerate(masks, 1):
+            for b, band in enumerate(source_bands, 1):
                 out = dst.GetRasterBand(b)
                 out.SetDescription(band.GetDescription())
                 out.SetUnitType(band.GetUnitType())
@@ -301,10 +361,12 @@ def _write_spatial(path, output, model_path, grid, dtype, nodata, window_size, s
                     win = x, y, min(size, w-x), min(size, h-y)
                     data = source.ReadAsArray(*win).reshape(bands, win[3], win[2])
                     valid = np.isfinite(data) & (data != nodata)
-                    for b, band in enumerate(masks):
-                        if band.GetMaskFlags() != gdal.GMF_ALL_VALID:
-                            valid[b] &= band.GetMaskBand().ReadAsArray(*win) != 0
+                    for b, mask in masks:
+                        valid[b] &= mask.ReadAsArray(*win) != 0
                     iy, ix = np.nonzero(valid.any(axis=0))
+                    if not len(ix):
+                        # A fresh GeoTIFF returns the declared NoData value for unwritten tiles.
+                        continue
                     result = np.full(data.shape, nodata, dtype=np.float64)
                     # Bound intermediate lattice size even for unusually dense spatial grids.
                     capacity = 1024 if min(grid.dx/gt[1], grid.dy/-gt[5]) < 8 else 65536

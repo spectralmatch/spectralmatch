@@ -79,3 +79,45 @@ def test_sparse_fallback_mask_cog_and_isolated_anchor(tmp_path):
     np.testing.assert_array_equal(_read(isolated),_read(outputs[-1]))
     with pytest.raises(ValueError,match='unique output'):
         spatial_latent_change([original], [original])
+
+
+@pytest.mark.parametrize("far_row, far_col", [(2, 3), (2000, 3000)])
+def test_grid_corners_at_edges_and_between_sparse_samples(far_row, far_col):
+    from spectralmatch.match.spatial_latent_change import _Grid, _SpatialModel
+
+    grid = _Grid(0, 0, 1, 1, far_row + 1, far_col + 1)
+    rows = np.array([0, far_row - 1, far_row, far_row])
+    cols = np.array([0, far_col - 1, far_col, far_col - 1])
+    nodes, corners = _SpatialModel._grid_nodes(rows, cols, grid)
+    for indices, (dr, dc) in zip(corners, [(0, 0), (0, 1), (1, 0), (1, 1)]):
+        expected = np.minimum(rows + dr, far_row)*grid.cols + np.minimum(cols + dc, far_col)
+        np.testing.assert_array_equal(nodes[indices], expected)
+
+
+def test_integer_nodata_and_empty_output_windows(tmp_path):
+    from spectralmatch.match.spatial_latent_change import _Grid, _write_spatial
+
+    model = tmp_path / "model.npz"
+    knots = np.array([0., 200.])
+    np.savez(model, centers=[[0., 0.]], counts=[512], bands=1,
+             q0=knots, curves0=[knots + 3])
+    # The 31-pixel processing windows straddle physical 32-pixel TIFF blocks.
+    # This exercises blank windows next to valid pixels in both directions.
+    src = tmp_path / "integer.tif"
+    data = np.full((100, 100), -9999, dtype=np.int16)
+    data[28:35, 28:35] = 80
+    data[-1, -1] = 100
+    with gdal.GetDriverByName("GTiff").Create(str(src), 100, 100, 1, gdal.GDT_Int16) as ds:
+        ds.SetGeoTransform((0, 1, 0, 100, 0, -1))
+        band = ds.GetRasterBand(1)
+        band.SetNoDataValue(-9999)
+        band.WriteArray(data)
+    for nodata in (-9999, -8888):
+        dst = tmp_path / f"out{nodata}.tif"
+        _write_spatial(str(src), str(dst), str(model), _Grid(0, 100, 100, 100, 1, 1),
+                       "Int16", nodata, 31, False, None, False, 1, False)
+        expected = np.where(data == -9999, nodata, data + 3)
+        with gdal.Open(str(dst)) as ds:
+            np.testing.assert_array_equal(ds.ReadAsArray(), expected)
+            np.testing.assert_array_equal(ds.GetRasterBand(1).GetMaskBand().ReadAsArray() != 0,
+                                          data != -9999)

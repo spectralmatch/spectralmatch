@@ -144,7 +144,7 @@ def _sample_windows(width, height, maximum, polygon, transform):
             yield x, y, w, h
 
 
-def _sampling_view(path, bounds, projection, width, height, calculation_dtype, vector_mask):
+def _sampling_view(path, bounds, projection, width, height, calculation_dtype, vector_mask, *, block_size=None):
     mode, cutline = _resolve_cutline_options(vector_mask, Path(path).stem)
     # Rasterize an excluded cutline as an inclusion mask and invert its
     # alpha below. GDAL's warp API only supports inclusion cutlines.
@@ -152,6 +152,9 @@ def _sampling_view(path, bounds, projection, width, height, calculation_dtype, v
                    width=width, height=height, resampleAlg='near', overviewLevel='NONE',
                    outputType=gdal.GDT_Float64 if calculation_dtype == 'float64' else gdal.GDT_Float32,
                    dstNodata=float('nan'), warpOptions=['UNIFIED_SRC_NODATA=NO'])
+    if block_size is not None:
+        # Sampling reads scattered small patches. Limit the surrounding pixels warped per read.
+        options['creationOptions'] = [f'BLOCKXSIZE={block_size}', f'BLOCKYSIZE={block_size}']
     data = gdal.Warp('', path, **options, **(cutline if mode == 'include' else {}))
     exclusion = gdal.Warp('', path, **options, **cutline,
                           dstAlpha=True) if mode == 'exclude' else None
