@@ -81,6 +81,25 @@ def test_sparse_fallback_mask_cog_and_isolated_anchor(tmp_path):
         spatial_latent_change([original], [original])
 
 
+@pytest.mark.parametrize("minimum, connected", [(0, True), (16, True), (20, False)])
+def test_min_overlap_area_controls_pairwise_matching(tmp_path, minimum, connected):
+    # The rasters share one column of 16 one-square-metre pixels.
+    ground = np.arange(16 * 39, dtype=np.float32).reshape(1, 16, 39)
+    anchor = _write(tmp_path / 'anchor.tif', ground[:, :, :20], 0)
+    values = ground[:, :, 19:] + 100
+    subject = _write(tmp_path / 'subject.tif', values, 19)
+    outputs = [str(tmp_path / f'out{i}.tif') for i in range(2)]
+
+    spatial_latent_change([anchor, subject], outputs, min_overlap_area=minimum,
+                          number_of_blocks='[1,1]grd')
+
+    np.testing.assert_array_equal(_read(outputs[0]), _read(anchor))
+    if connected:
+        assert not np.array_equal(_read(outputs[1]), _read(subject))
+    else:
+        np.testing.assert_array_equal(_read(outputs[1]), _read(subject))
+
+
 @pytest.mark.parametrize("far_row, far_col", [(2, 3), (2000, 3000)])
 def test_grid_corners_at_edges_and_between_sparse_samples(far_row, far_col):
     from spectralmatch.match.spatial_latent_change import _Grid, _SpatialModel

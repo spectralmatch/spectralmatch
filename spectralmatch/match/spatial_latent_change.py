@@ -10,7 +10,7 @@ from typing import Literal
 import numpy as np
 from osgeo import gdal, gdal_array
 from scipy.spatial import cKDTree
-from shapely import box, from_wkb, intersects_xy, union_all
+from shapely import STRtree, box, from_wkb, intersects_xy, union_all
 
 from ..footprint_reads import load_footprints
 from ..types_and_validation import Match as MatchValidation, Universal
@@ -398,6 +398,7 @@ def spatial_latent_change(
     reference_index: int = 1,
     number_of_blocks: str | int | tuple[int, int] = '500crs',
     max_samples: int = 8192,
+    min_overlap_area: float = 0.0,
     max_iterations: int = 10,
     uniform_share: float = 0.0,
     calculation_dtype: Universal.CalculationDtype = 'float32',
@@ -435,10 +436,16 @@ def spatial_latent_change(
     have fewer than 128 usable samples. Fitting and writing are windowed. image_threads controls
     overlap-block batches and final image jobs, tile_threads controls band workers and native
     output tiling. Workers must share the inputs and output directory. Disjoint geographic
-    components have separate anchors. A geometric overlap with insufficient usable data raises.
+    components have separate anchors. min_overlap_area is the minimum pairwise overlap area
+    in squared CRS units. The default of zero accepts any positive intersection. A scene
+    disconnected by this threshold can still appear in the output, as a separate anchor
+    if it has no other matching neighbors. A qualifying overlap with insufficient usable data raises.
     """
     if not isinstance(uniform_share, (float,int)) or not 0 <= uniform_share <= 1:
         raise ValueError('uniform_share must be between zero and one')
+    if (isinstance(min_overlap_area, bool) or not isinstance(min_overlap_area, (int, float))
+            or not math.isfinite(min_overlap_area) or min_overlap_area < 0):
+        raise ValueError('min_overlap_area must be a finite nonnegative area in squared CRS units')
     mode, target = MatchValidation.parse_block_target(number_of_blocks)
     setup, paths, outputs, pending = _setup_histogram_match(
         'spatial_latent_change', '$_SpatialLatentChange.tif', input_images, output_images, reference_index,
@@ -462,6 +469,14 @@ def spatial_latent_change(
     extents = [box(*_get_gdal_bounds(path)) for path in paths]
     shapes = [extent.intersection(from_wkb(footprints[p])) if p in footprints else extent
               for extent, p in zip(extents, paths)]
+    neighbors = [set() for _ in shapes]
+    for i, j in STRtree(shapes).query(shapes, predicate='intersects').T:
+        if i >= j:
+            continue
+        area = shapes[i].intersection(shapes[j]).area
+        if area > 0 and area >= min_overlap_area:
+            neighbors[i].add(j)
+            neighbors[j].add(i)
     left,bottom,right,top = bounds = union_all(extents).bounds
     if mode == 'coefficient_of_variation':
         rows,cols = _compute_mosaic_coefficient_of_variation(paths, setup['nodata_val'], debug_logs=debug_logs)
@@ -477,14 +492,15 @@ def spatial_latent_change(
         models = {reference_index-1: None}
         remaining = [i for i in range(len(paths)) if i not in models]
         while remaining:
-            covered = union_all([shapes[i] for i in models])
-            areas = {i: shapes[i].intersection(covered).area for i in remaining}
-            candidates = sorted((i for i in remaining if areas[i] > 0), key=areas.get, reverse=True)
+            parents_by_scene = {i: [j for j in models if j in neighbors[i]] for i in remaining}
+            areas = {i: shapes[i].intersection(union_all([shapes[j] for j in parents])).area
+                     for i, parents in parents_by_scene.items() if parents}
+            candidates = sorted(areas, key=areas.get, reverse=True)
             if not candidates:
                 models[remaining.pop(0)] = None
                 continue
             for i in candidates:
-                parents = [j for j in models if shapes[i].intersection(shapes[j]).area > 0]
+                parents = parents_by_scene[i]
                 model_path = str(Path(temp)/f'{i}.npz')
                 _print_step_start(f'spatial_latent_change fit {Path(paths[i]).stem}')
                 if _fit_scene(i, parents, paths, shapes, models, grid, model_path, fit_options, pool):
