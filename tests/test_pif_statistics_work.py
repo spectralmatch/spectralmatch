@@ -74,7 +74,8 @@ def test_overlap_pif_only_calculates_needed_preliminary_statistics(tmp_path, mon
         assert saved['A']['overlap_stats']['B']['band_0']['size'] > 0
 
 
-def test_entire_mode_keeps_both_statistics_passes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("save", [False, True])
+def test_entire_mode_collects_whole_scene_statistics_only_for_export(tmp_path, monkeypatch, save):
     paths = rasters(tmp_path)
     calls = []
     for name in ('_whole_stats_process_image', '_overlap_stats_process_image'):
@@ -84,6 +85,7 @@ def test_entire_mode_keeps_both_statistics_passes(tmp_path, monkeypatch):
             return _original(*args, **kwargs)
         monkeypatch.setattr(match, name, wrapper)
     Match.global_regression(paths, [str(tmp_path/f'{n}_out.tif') for n in ('A','B')],
-                            pif_method='entire', estimate_stats=False)
-    assert calls.count('_whole_stats_process_image') == 2
+                            pif_method='entire', estimate_stats=False,
+                            save_adjustments=str(tmp_path/'adjustments.json') if save else None)
+    assert calls.count('_whole_stats_process_image') == (2 if save else 0)
     assert calls.count('_overlap_stats_process_image') == 1

@@ -28,6 +28,18 @@ pytest.importorskip("shapely", minversion="2.1")
 module = importlib.import_module("spectralmatch.seamline.markov_triangles")
 
 
+def _edge_expression(specification):
+    """Translate test data tables into explicit expression examples."""
+    terms = []
+    for variable, weight, gsds, bands in specification:
+        if not weight:
+            continue
+        call = (f"{variable}(gsds={gsds!r}, bands={bands!r})" if variable.startswith('laplacian_')
+                else f"raster_cost({variable!r}, gsds={gsds!r}, bands={bands!r})")
+        terms.append(f"{weight!r} * {call}")
+    return ' + '.join(terms) or '0'
+
+
 def _inputs(tmp_path, offsets=(0, 8), *, field="image", crs="EPSG:32604"):
     paths = []
     for index, offset in enumerate(offsets):
@@ -49,7 +61,8 @@ def _inputs(tmp_path, offsets=(0, 8), *, field="image", crs="EPSG:32604"):
 
 def _run(source, output, **kwargs):
     paths = gpd.read_file(source).image_path.drop_duplicates().tolist()
-    return markov_triangles(paths, output, input_polygons=source, **kwargs)
+    kwargs.setdefault("seam_exploration_fraction", 1)
+    return markov_triangles(paths, output, input_footprints=source, **kwargs)
 
 
 def _assert_partition(source, result, field="image"):
@@ -138,7 +151,7 @@ def test_raster_sampling_restores_gdal_thread_settings(monkeypatch, fail):
 @pytest.mark.parametrize("debug_logs", [False, True])
 def test_node_progress_reports_stages(tmp_path, capsys, debug_logs):
     source = _inputs(tmp_path)
-    _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_curve=[[0, 4]], debug_logs=debug_logs)
+    _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_by_seam_distance={0: 4}, debug_logs=debug_logs)
     progress = capsys.readouterr().out
     for stage in (
         "building mesh",
@@ -194,11 +207,11 @@ def test_markov_basic_api_and_parallel_hierarchy(tmp_path, workers):
     assert (
         markov_triangles(
             input_images=list(gpd.read_file(source).image_path),
-            input_polygons=source,
+            input_footprints=source,
             input_layer="footprints",
             output_mask=output,
             image_field_name="source",
-            mesh_max_edge_length_curve=[[0, 4]],
+            mesh_max_edge_length_by_seam_distance={0: 4},
             quadtree_max_images_per_leaf=2,
             image_threads=workers,
             debug_logs=True,
@@ -224,7 +237,7 @@ def test_hierarchy_matches_across_serial_process_and_dask(tmp_path, monkeypatch)
         },
     ):
         path = str(tmp_path / f"out{len(outputs)}.gpkg")
-        _run(source, path, mesh_max_edge_length_curve=[[0, 4]], quadtree_max_images_per_leaf=2, **mode)
+        _run(source, path, mesh_max_edge_length_by_seam_distance={0: 4}, quadtree_max_images_per_leaf=2, **mode)
         outputs.append(_assert_partition(source, path).set_index("image"))
     for output in outputs[1:]:
         assert set(output.index) == set(outputs[0].index)
@@ -252,7 +265,7 @@ def test_narrow_islands_holes_and_duplicate_image_ids(tmp_path):
     gpd.GeoDataFrame(pd.concat([frame, duplicate]), crs=frame.crs).to_file(
         source, layer="footprints"
     )
-    output = _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_curve=[[0, 5]])
+    output = _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_by_seam_distance={0: 5})
     _assert_partition(source, output)
 
 
@@ -271,7 +284,7 @@ def test_divergence_and_low_cost_seam(tmp_path):
         crs="EPSG:32604",
         transform=(8, 1, 0, 16, 0, -1),
     )
-    output = _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_curve=[[0, 1]])
+    output = _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_by_seam_distance={0: 1})
     result = _assert_partition(source, output).set_index("image")
     seam = result.loc["image0"].geometry.intersection(result.loc["image1"].geometry)
     assert seam.length > 0
@@ -304,19 +317,19 @@ def test_foreground_protection_and_infeasible_constraints(tmp_path):
     protected = box(10, 1, 18, 15)
     gpd.GeoDataFrame(geometry=[protected], crs=32604).to_file(mask)
     output = _run(
-        source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_curve=[[0, 2]], foreground_path=mask
+        source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_by_seam_distance={0: 2}, foreground_path=mask
     )
     result = _assert_partition(source, output).set_index("image")
     assert result.loc["image1"].geometry.covers(protected)
     gpd.GeoDataFrame(geometry=[box(0, 0, 24, 16)], crs=32604).to_file(mask)
     with pytest.raises(ValueError, match="infeasible"):
-        _run(source, str(tmp_path / "bad.gpkg"), mesh_max_edge_length_curve=[[0, 2]], foreground_path=mask)
+        _run(source, str(tmp_path / "bad.gpkg"), mesh_max_edge_length_by_seam_distance={0: 2}, foreground_path=mask)
 
 
 def test_resume_failure_marker_and_input_protection(tmp_path, monkeypatch):
     source = _inputs(tmp_path)
     output = str(tmp_path / "out.gpkg")
-    _run(source, output, mesh_max_edge_length_curve=[[0, 4]])
+    _run(source, output, mesh_max_edge_length_by_seam_distance={0: 4})
     actual = module._solve_node
     monkeypatch.setattr(
         module,
@@ -330,7 +343,7 @@ def test_resume_failure_marker_and_input_protection(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="worker failed"):
         _run(source, output, resume_from_outputs="yes")
     monkeypatch.setattr(module, "_solve_node", actual)
-    _run(source, output, mesh_max_edge_length_curve=[[0, 4]], resume_from_outputs="yes")
+    _run(source, output, mesh_max_edge_length_by_seam_distance={0: 4}, resume_from_outputs="yes")
     assert not os.path.exists(output + ".incomplete")
     with pytest.raises(ValueError, match="different files"):
         _run(source, source)
@@ -339,10 +352,10 @@ def test_resume_failure_marker_and_input_protection(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "params",
     [
-        {"mesh_max_edge_length_curve": [[0, 0]]},
-        {"mesh_max_edge_length_curve": [[0, float("nan")]]},
-        {"image_quality_weight": -1},
-        {"image_quality_weight": float("inf")},
+        {"mesh_max_edge_length_by_seam_distance": {0:0}},
+        {"mesh_max_edge_length_by_seam_distance": {0:float("nan")}},
+        {"sampling_batch_memory_mb": -1},
+        {"sampling_batch_memory_mb": float("inf")},
         {"quadtree_overlap": 0.5},
         {"quadtree_overlap": 0},
         {"quadtree_max_images_per_leaf": False},
@@ -372,7 +385,7 @@ def test_sources_use_inputs_not_path_attributes(tmp_path, monkeypatch):
         lambda *args: pytest.fail("Supplied footprints must not be recalculated"),
     )
     output = markov_triangles(
-        paths, str(tmp_path / "matched.gpkg"), input_polygons=source, mesh_max_edge_length_curve=[[0, 4]]
+        paths, str(tmp_path / "matched.gpkg"), input_footprints=source, mesh_max_edge_length_by_seam_distance={0: 4}
     )
     result = gpd.read_file(output)
     assert set(result.image) == {"image0", "image1"}
@@ -381,16 +394,16 @@ def test_sources_use_inputs_not_path_attributes(tmp_path, monkeypatch):
         markov_triangles(
             paths,
             str(tmp_path / "bands.gpkg"),
-            input_polygons=source,
-            edge_variables_weights_gsds_bands=[["laplacian_difference", 1, [1], [2]]],
+            input_footprints=source,
+            edge_cost=_edge_expression([["laplacian_difference", 1, [1], [2]]]),
         )
     frame.iloc[:1].to_file(source, layer="footprints")
     with pytest.raises(ValueError, match="No footprint.*image1"):
-        markov_triangles(paths, str(tmp_path / "missing.gpkg"), input_polygons=source)
+        markov_triangles(paths, str(tmp_path / "missing.gpkg"), input_footprints=source)
     frame.set_crs(4326, allow_override=True).to_file(source, layer="footprints")
     with pytest.raises(ValueError, match="projected CRS"):
         markov_triangles(
-            paths, str(tmp_path / "geographic.gpkg"), input_polygons=source
+            paths, str(tmp_path / "geographic.gpkg"), input_footprints=source
         )
 
 
@@ -403,7 +416,7 @@ def test_real_nodata_hole_boundary_and_rotated_rasters(tmp_path):
         pixels[4:8, 6:8] = 0
         dataset.GetRasterBand(1).WriteArray(pixels)
     create_footprints(paths, source)
-    output = _run(source, str(tmp_path / "hole.gpkg"), mesh_max_edge_length_curve=[[0, 2]])
+    output = _run(source, str(tmp_path / "hole.gpkg"), mesh_max_edge_length_by_seam_distance={0: 2})
     _assert_partition(source, output)
     for index, path in enumerate(paths):
         create_dummy_raster(
@@ -415,7 +428,7 @@ def test_real_nodata_hole_boundary_and_rotated_rasters(tmp_path):
             transform=(index * 8, 2, 1, 30, 1, -2),
         )
     create_footprints(paths, source)
-    output = _run(source, str(tmp_path / "rotated.gpkg"), mesh_max_edge_length_curve=[[0, 3]])
+    output = _run(source, str(tmp_path / "rotated.gpkg"), mesh_max_edge_length_by_seam_distance={0: 3})
     _assert_partition(source, output)
 
 
@@ -426,7 +439,7 @@ def test_missing_mask_samples_are_not_silently_used(tmp_path):
     with gdal.Open(path, gdal.GA_Update) as dataset:
         dataset.GetRasterBand(1).Fill(0)
     with pytest.raises(ValueError, match="nodata"):
-        _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_curve=[[0, 2]])
+        _run(source, str(tmp_path / "out.gpkg"), mesh_max_edge_length_by_seam_distance={0: 2})
 
 
 def test_raster_crs_and_footprint_extent_validation(tmp_path):
@@ -464,7 +477,7 @@ def test_validate_resume_recomputes_wrong_layer(tmp_path):
     gpd.GeoDataFrame({"wrong": ["A"]}, geometry=[box(0, 0, 1, 1)], crs=32604).to_file(
         output, layer="unrelated"
     )
-    _run(source, output, mesh_max_edge_length_curve=[[0, 4]], resume_from_outputs="validate")
+    _run(source, output, mesh_max_edge_length_by_seam_distance={0: 4}, resume_from_outputs="validate")
     result = gpd.read_file(output, layer="seamlines")
     assert "image" in result and sum(result.geometry.area) == pytest.approx(384)
 
@@ -489,14 +502,14 @@ def test_default_band_and_explicit_band_selection(tmp_path, monkeypatch):
         return actual(candidate, paths, coordinates, bands, spacing, sampler)
 
     monkeypatch.setattr(module, "_laplacian", capture)
-    _run(source, str(tmp_path / "rgb.gpkg"), mesh_max_edge_length_curve=[[0, 4]])
+    _run(source, str(tmp_path / "rgb.gpkg"), mesh_max_edge_length_by_seam_distance={0: 4})
     assert selected and set(selected) == {(1,)}
     selected.clear()
     _run(
         source,
         str(tmp_path / "red.gpkg"),
-        mesh_max_edge_length_curve=[[0, 4]],
-        edge_variables_weights_gsds_bands=[["laplacian_difference", 1, [1], [2]]],
+        mesh_max_edge_length_by_seam_distance={0: 4},
+        edge_cost=_edge_expression([["laplacian_difference", 1, [1], [2]]]),
     )
     assert selected and set(selected) == {(2,)}
 
@@ -505,7 +518,7 @@ def test_validate_resume_replaces_corrupt_output(tmp_path):
     source = _inputs(tmp_path)
     output = tmp_path / "corrupt.gpkg"
     output.write_text("incomplete file")
-    _run(source, str(output), mesh_max_edge_length_curve=[[0, 4]], resume_from_outputs="validate")
+    _run(source, str(output), mesh_max_edge_length_by_seam_distance={0: 4}, resume_from_outputs="validate")
     _assert_partition(source, str(output))
 
 
@@ -578,11 +591,7 @@ def test_variable_reducers_and_multipliers(monkeypatch, scale_reducer, band_redu
 )
 def test_invalid_variable_specs(tmp_path, variable):
     with pytest.raises(ValueError):
-        markov_triangles(
-            "unused.tif",
-            str(tmp_path / "out.gpkg"),
-            edge_variables_weights_gsds_bands=[variable],
-        )
+        module._variables([variable])
 
 
 def test_zero_weights_skip_reads_and_match_difference_only(tmp_path, monkeypatch):
@@ -598,7 +607,7 @@ def test_zero_weights_skip_reads_and_match_difference_only(tmp_path, monkeypatch
         lambda *args, **kwargs: pytest.fail("Disabled terms must not read pixels"),
     )
     result = _run(
-        source, str(tmp_path / "none.gpkg"), edge_variables_weights_gsds_bands=disabled
+        source, str(tmp_path / "none.gpkg"), edge_cost=_edge_expression(disabled)
     )
     _assert_partition(source, result)
     monkeypatch.setattr(module._RasterSampler, "sample", actual)
@@ -607,65 +616,35 @@ def test_zero_weights_skip_reads_and_match_difference_only(tmp_path, monkeypatch
         _run(
             source,
             str(tmp_path / "difference.gpkg"),
-            edge_variables_weights_gsds_bands=difference,
+            edge_cost=_edge_expression(difference),
         )
     ).set_index("image")
     b = gpd.read_file(
         _run(
             source,
             str(tmp_path / "disabled.gpkg"),
-            edge_variables_weights_gsds_bands=difference + disabled,
+            edge_cost=_edge_expression(difference + disabled),
         )
     ).set_index("image")
     assert all(a.loc[name].geometry.equals(b.loc[name].geometry) for name in a.index)
 
 
 @pytest.mark.parametrize("descending", [True, False])
-def test_quality_prefers_more_area_and_saves_expression(tmp_path, descending):
+def test_image_cost_prefers_more_area_without_hidden_normalization(tmp_path, descending):
     source = _inputs(tmp_path)
     frame = gpd.read_file(source)
     frame["quality"] = [10, 90]
     frame["clouds"] = [2, 4]
     frame.to_file(source, layer="footprints")
-    output = _run(
-        source,
-        str(tmp_path / "quality.gpkg"),
-        edge_variables_weights_gsds_bands=[],
-        image_rank_function="{quality} - {clouds}",
-        image_rank_descending=descending,
-        image_quality_weight=2,
-        mesh_max_edge_length_curve=[[0, 3]],
-    )
+    sign = -1 if descending else 1
+    output = _run(source, str(tmp_path / "quality.gpkg"), edge_cost="0",
+                  triangle_cost=f"{sign} * {{stat:triangle_area}} * ({{var:quality}} - {{var:clouds}})",
+                  mesh_max_edge_length_by_seam_distance={0: 3})
     result = _assert_partition(source, output).set_index("image")
-    favored = "image1" if descending else "image0"
-    # Whole-triangle eligibility may reserve boundary-crossing faces for
-    # the other image; ranking still gives the favored image more area.
-    other = "image0" if descending else "image1"
+    favored, other = ("image1", "image0") if descending else ("image0", "image1")
     assert result.loc[favored].geometry.area > result.loc[other].geometry.area
     assert result.loc[favored].geometry.area <= 256 + 1e-7
-    assert result.quality_score.to_dict() == {"image0": 8, "image1": 86}
-    weighted = Seamline.weighted(
-        source,
-        str(tmp_path / "weighted.gpkg"),
-        rank_function="{quality} - {clouds}",
-        rank_descending=descending,
-    )
-    scores = gpd.read_file(weighted).set_index("image").weighted_score.to_dict()
-    assert scores == result.quality_score.to_dict()
-    zero = _run(
-        source,
-        str(tmp_path / "zero.gpkg"),
-        edge_variables_weights_gsds_bands=[],
-        image_rank_function="{quality}",
-        image_quality_weight=0,
-        mesh_max_edge_length_curve=[[0, 3]],
-    )
-    zero_result = gpd.read_file(zero).set_index("image")
-    assert zero_result.loc["image0"].geometry.area > zero_result.loc["image1"].geometry.area
-    if descending:
-        assert result.loc["image1"].geometry.area > zero_result.loc["image1"].geometry.area
-    else:
-        assert result.loc["image0"].geometry.area == pytest.approx(zero_result.loc["image0"].geometry.area)
+    assert 'quality_score' not in result
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -748,8 +727,8 @@ def test_direct_external_costs_route_seam_and_validate_nodata(tmp_path):
         _run(
             source,
             str(tmp_path / "cost.gpkg"),
-            mesh_max_edge_length_curve=[[0, 1]],
-            edge_variables_weights_gsds_bands=variable,
+            mesh_max_edge_length_by_seam_distance={0: 1},
+            edge_cost=_edge_expression(variable),
         ),
     ).set_index("image")
     seam = result.loc["image0"].geometry.intersection(result.loc["image1"].geometry)
@@ -771,7 +750,7 @@ def test_direct_external_costs_route_seam_and_validate_nodata(tmp_path):
         _run(
             source,
             str(tmp_path / "negative.gpkg"),
-            edge_variables_weights_gsds_bands=variable,
+            edge_cost=_edge_expression(variable),
         )
     with gdal.Open(cost_path, gdal.GA_Update) as dataset:
         dataset.GetRasterBand(1).Fill(-99)
@@ -780,7 +759,7 @@ def test_direct_external_costs_route_seam_and_validate_nodata(tmp_path):
         _run(
             source,
             str(tmp_path / "nodata.gpkg"),
-            edge_variables_weights_gsds_bands=variable,
+            edge_cost=_edge_expression(variable),
         )
 
 
@@ -827,10 +806,10 @@ def test_scales_are_independent_of_mesh_and_shared_between_terms(tmp_path, monke
         _run(
             source,
             str(tmp_path / f"mesh{spacing}.gpkg"),
-            mesh_max_edge_length_curve=[[0, spacing]],
-            edge_variables_weights_gsds_bands=variables,
+            mesh_max_edge_length_by_seam_distance={0: spacing},
+            edge_cost=_edge_expression(variables),
         )
-        assert sorted(calls) == [
+        assert sorted(set(calls)) == [
             ("image0", 1),
             ("image0", 3),
             ("image1", 1),
@@ -844,8 +823,8 @@ def test_nonfinite_quality_rejected(tmp_path, score):
     frame = gpd.read_file(source)
     frame["quality"] = [1, score]
     frame.to_file(source, layer="footprints")
-    with pytest.raises(ValueError, match="finite numeric"):
-        _run(source, str(tmp_path / "quality.gpkg"), image_rank_function="{quality}")
+    with pytest.raises(ValueError, match="finite"):
+        _run(source, str(tmp_path / "quality.gpkg"), triangle_cost="-{stat:triangle_area} * {var:quality}")
 
 
 def test_quality_foreground_hierarchy_preserves_original_scores(tmp_path):
@@ -856,13 +835,13 @@ def test_quality_foreground_hierarchy_preserves_original_scores(tmp_path):
     output = _run(
         source,
         str(tmp_path / "quality.gpkg"),
-        edge_variables_weights_gsds_bands=[],
-        image_rank_function="{quality}",
+        edge_cost=_edge_expression([]),
+        triangle_cost="-{stat:triangle_area} * {var:quality}",
         quadtree_max_images_per_leaf=2,
-        mesh_max_edge_length_curve=[[0, 2]],
+        mesh_max_edge_length_by_seam_distance={0: 2},
     )
     result = _assert_partition(source, output).set_index("image")
-    assert result.quality_score.to_dict() == dict(zip(frame.image, frame.quality))
+    assert "quality_score" not in result
     # Unique coverage is 160; the preferred image also wins overlap area,
     # subject to whole-face eligibility at each hierarchy level.
     assert 160 < result.loc["image3"].geometry.area <= 256 + 1e-7
@@ -886,16 +865,10 @@ def test_native_defaults_and_mixed_image_resolutions(tmp_path, monkeypatch):
             crs="EPSG:32604",
             transform=(index * 8, resolution, 0, 16, 0, -resolution),
         )
-    default = (
-        inspect.signature(markov_triangles)
-        .parameters["edge_variables_weights_gsds_bands"]
-        .default
-    )
-    assert default == [
-        ["laplacian_difference", 1.0, ["native"], [1]],
-        ["laplacian_magnitude", 0.25, [100], [1]],
-    ]
-    _, _, terms = module._sources(frame, "image", default)
+    from spectralmatch.seamline._markov_cost import CostExpression
+    default = inspect.signature(markov_triangles).parameters["edge_cost"].default
+    expression = CostExpression(default, "edge")
+    _, _, terms = module._sources(frame, "image", expression.specifications)
     assert [term[3] for term in terms] == [(0.5,), (100,)]
     actual, calls = module._laplacian, []
 
@@ -904,15 +877,15 @@ def test_native_defaults_and_mixed_image_resolutions(tmp_path, monkeypatch):
         return actual(candidate, paths, coordinates, bands, gsd, sampler)
 
     monkeypatch.setattr(module, "_laplacian", capture)
-    result = _run(source, str(tmp_path / "native.gpkg"), mesh_max_edge_length_curve=[[0, 4]])
+    result = _run(source, str(tmp_path / "native.gpkg"), mesh_max_edge_length_by_seam_distance={0: 4})
     _assert_partition(source, result)
-    assert calls == [
+    assert sorted(set(calls)) == [
         ("image0", 0.5, (1,)),
-        ("image1", 0.5, (1,)),
         ("image0", 100, (1,)),
+        ("image1", 0.5, (1,)),
         ("image1", 100, (1,)),
     ]
-    assert default[0][2] == ["native"]
+    assert expression.specifications[0][2] == ["native"]
 
 
 def test_native_external_resolution_and_reprojection(tmp_path):
@@ -934,7 +907,7 @@ def test_native_external_resolution_and_reprojection(tmp_path):
     result = _run(
         source,
         str(tmp_path / "external.gpkg"),
-        edge_variables_weights_gsds_bands=[variable],
+        edge_cost=_edge_expression([variable]),
     )
     _assert_partition(source, result)
     create_dummy_raster(
@@ -964,13 +937,13 @@ def test_native_alias_reuses_matching_explicit_resolution(tmp_path, monkeypatch)
     _run(
         source,
         str(tmp_path / "aliases.gpkg"),
-        edge_variables_weights_gsds_bands=[
+        edge_cost=_edge_expression([
             ["laplacian_difference", 1, ["native"], [1]],
             ["laplacian_magnitude", 0.25, [1], [1]],
             ["missing.tif", 0, ["native"], [1]],
-        ],
+        ]),
     )
-    assert calls == [("image0", 1), ("image1", 1)]
+    assert sorted(set(calls)) == [("image0", 1), ("image1", 1)]
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -1083,7 +1056,7 @@ def test_single_value_cannot_use_reducer(tmp_path, reducer, position, kind, valu
         markov_triangles(
             "unused.tif",
             str(tmp_path / "output.gpkg"),
-            edge_variables_weights_gsds_bands=[term],
+            edge_cost=_edge_expression([term]),
         )
 
 
@@ -1108,8 +1081,8 @@ def test_single_selection_is_not_aggregated(monkeypatch):
     assert module._reduce(np.array([[7], [9]]), term[4], axis=1).tolist() == [7, 9]
 
 
-def _assert_mesh_coverage(coverages, edge_length_curve=None):
-    faces, visible = module._mesh(coverages, edge_length_curve)
+def _assert_mesh_coverage(coverages, edge_length=20):
+    faces, visible = module._mesh(coverages, edge_length)
     target = unary_union(coverages)
     assert faces and visible.any(axis=1).all()
     assert unary_union(faces).symmetric_difference(target).area < 1e-6
@@ -1147,7 +1120,7 @@ def test_unowned_triangles_are_split_without_losing_coverage():
 
 
 def test_constant_profile_limits_shared_triangle_edge_lengths():
-    faces, _ = _assert_mesh_coverage([box(0, 0, 100, 100)] * 2, [[0, 10]])
+    faces, _ = _assert_mesh_coverage([box(0, 0, 100, 100)] * 2, 10)
     for face in faces:
         sides = np.diff(np.asarray(face.exterior.coords), axis=0)
         assert np.linalg.norm(sides, axis=1).max() <= 10 * (1 + 1e-8)
@@ -1158,7 +1131,7 @@ def test_no_raster_cost_reads_when_all_edges_have_the_same_forced_image(tmp_path
     monkeypatch.setattr(module, '_shared_samples',
                         lambda *a, **k: pytest.fail('Disjoint images have no seam edges to sample'))
     _assert_partition(source, _run(source, str(tmp_path/'disjoint.gpkg'),
-                                  mesh_max_edge_length_curve=[[0, 4]]))
+                                  mesh_max_edge_length_by_seam_distance={0: 4}))
 
 
 def test_sampling_only_eligible_labels_preserves_feasible_costs(monkeypatch):
@@ -1185,5 +1158,5 @@ def test_sampling_only_eligible_labels_preserves_feasible_costs(monkeypatch):
 
 def test_triangle_api_has_only_the_edge_length_mesh_control():
     params = inspect.signature(markov_triangles).parameters
-    assert {name for name in params if name.startswith('mesh_')} == {'mesh_max_edge_length_curve'}
-    assert params['mesh_max_edge_length_curve'].default is None
+    assert {name for name in params if name.startswith('mesh_')} == {'mesh_max_edge_length_by_seam_distance'}
+    assert params['mesh_max_edge_length_by_seam_distance'].default == {0: 200}

@@ -786,57 +786,37 @@ def _download_block_map(
     ds = None
 
 
-def _compute_block_size(
-    input_image_array_path: list,
-    target_blocks_per_image: int | float,
-    bounds_canvas_coords: tuple,
-):
-    """
-    Calculates the number of rows and columns for dividing a bounding rectangle into target-sized blocks.
+def _resolve_block_grid(mode, target, image_count, bounds, pixel_size):
+    """Choose whole rows and columns over the actual canvas, at source resolution or coarser."""
+    xmin, ymin, xmax, ymax = bounds
+    width, height = xmax - xmin, ymax - ymin
+    if not all(math.isfinite(v) and v > 0 for v in (width, height, *pixel_size)):
+        raise ValueError("Local block grid requires finite positive canvas dimensions and pixel sizes.")
+    max_cols = max(1, math.ceil(width / pixel_size[0]))
+    max_rows = max(1, math.ceil(height / pixel_size[1]))
+    if mode == "grid":
+        return min(target[0], max_rows), min(target[1], max_cols)
 
-    Args:
-        input_image_array_path (list): List of image paths to determine total image count.
-        target_blocks_per_image (int | float): Desired number of blocks per image.
-        bounds_canvas_coords (tuple): Bounding box covering all images (minx, miny, maxx, maxy).
+    if mode == "count":
+        # Match the legacy count convention: target blocks per input scene.
+        total = min(target * image_count, max_rows * max_cols)
+        ideal_rows = math.sqrt(total * height / width)
+        candidates = []
+        for rows in {math.floor(ideal_rows), math.ceil(ideal_rows)}:
+            rows = min(max_rows, max(1, rows))
+            cols = min(max_cols, max(1, round(total / rows)))
+            # When one axis saturates, place the remaining cells on the other.
+            rows = min(max_rows, max(1, round(total / cols)))
+            candidates.append((abs(rows * cols - total), abs(math.log((width / cols) / (height / rows))), rows, cols))
+        return min(candidates)[2:]
 
-    Returns:
-        Tuple[int, int]: Number of rows (num_row) and columns (num_col) for the block grid.
-    """
+    def nearest_side(span, limit):
+        ratio = span / max(target, span / limit)
+        low = max(1, min(limit, math.floor(ratio)))
+        high = min(limit, low + 1)
+        return min((low, high), key=lambda n: abs(span / n - target))
 
-    num_images = len(input_image_array_path)
-
-    # Total target blocks scaled by the number of images
-    total_blocks = target_blocks_per_image * num_images
-
-    x_min, y_min, x_max, y_max = bounds_canvas_coords
-    bounding_width = x_max - x_min
-    bounding_height = y_max - y_min
-
-    # Aspect ratio of the bounding rectangle
-    aspect_ratio = bounding_width / bounding_height
-
-    # Start by assuming the number of columns (num_col)
-    # We'll calculate num_col as the square root of total blocks scaled to the aspect ratio
-    num_col = math.sqrt(total_blocks * aspect_ratio)
-    num_col = max(1, round(num_col))  # Ensure at least one column
-
-    # Calculate the number of rows (num_row) to match the number of blocks
-    num_row = max(1, round(total_blocks / num_col))
-
-    # Adjust for the closest fit to ensure num_row * num_col ≈ total_blocks
-    while num_row * num_col < total_blocks:
-        if bounding_width > bounding_height:
-            num_col += 1
-        else:
-            num_row += 1
-
-    while num_row * num_col > total_blocks:
-        if bounding_width > bounding_height:
-            num_col -= 1
-        else:
-            num_row -= 1
-
-    return num_row, num_col
+    return nearest_side(height, max_rows), nearest_side(width, max_cols)
 
 
 def _smooth_array(

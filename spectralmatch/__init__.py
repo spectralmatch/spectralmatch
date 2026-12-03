@@ -13,6 +13,8 @@ from .statistics import (
 )
 from .seamline import Seamline, create_footprints, postprocess_footprints
 
+hm_mog = Match.hm_mog
+spatial_latent_change = Match.spatial_latent_change
 global_regression = Match.global_regression
 local_block_adjustment = Match.local_block_adjustment
 voronoi_center_seamline = Seamline.voronoi
@@ -23,6 +25,8 @@ __all__ = [
     "Pif",
     "joint_coregistration",
     "global_regression",
+    "hm_mog",
+    "spatial_latent_change",
     "local_block_adjustment",
     # Mask
     "band_math",

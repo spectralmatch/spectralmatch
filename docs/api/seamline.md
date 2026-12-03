@@ -26,7 +26,7 @@ These functions are also available as `Seamline.create_footprints`, `Seamline.po
 
 `create_footprints` polygonizes the GDAL validity mask of `band` (default 1), including nodata, dataset masks, or alpha masks as provided by GDAL. It retains all islands and holes, with one feature per image and fields `image` (basename without extension) and `image_path`. Images must have unique basenames and the same CRS. A categorical cloud raster must first encode invalid pixels as nodata or a validity mask; its class values alone do not define validity. `eight_connected` controls diagonal connectivity. Polygonization explicitly supplies the raster georeferencing for mask bands through [GDAL's DATASET_FOR_GEOREF option](https://gdal.org/en/stable/api/gdal_alg.html).
 
-Pass `metadata_csv` to attach image-level attributes during footprint creation. `metadata_image_field_name="image"` selects the CSV join column: its value must contain the full current image basename without extension, including any processing suffixes, using the same literal, case-insensitive substring matching as polygon identifiers. For example, `Worldview_20160922_Coregistered_Global_Local` or `Worldview_20160922_Coregistered_Global_Local.tif` matches that LocalMatch raster; `Worldview_20160922` alone does not. The field contains the image basename, as in local matching's `vector_mask` filter. Every input image must match exactly one CSV row; missing or ambiguous matches fail before polygonization. Unused rows are allowed. The join column is excluded from copied attributes; other columns retain inferred numeric or text types, and empty metadata cells become null. Column names must be nonempty and unique ignoring case, and attributes must not conflict with `image_field_name`, `image_path`, `geometry`, or the GeoPackage `fid`. The CSV is read once in the parent process. Its attributes survive postprocessing and can be referenced by `weighted_seamline(rank_function=...)` or `markov_triangles(image_rank_function=...)`. See [ImageMetadata.csv](../examples/data_worldview/Input/ImageMetadata.csv) for illustrative WorldView values; replace them with your own measurements. When joining new metadata into an existing output, use `resume_from_outputs="no"` to regenerate it.
+Pass `metadata_csv` to attach image-level attributes during footprint creation. `metadata_image_field_name="image"` selects the CSV join column: its value must contain the full current image basename without extension, including any processing suffixes, using the same literal, case-insensitive substring matching as polygon identifiers. For example, `Worldview_20160922_Coregistered_Global_Local` or `Worldview_20160922_Coregistered_Global_Local.tif` matches that LocalMatch raster; `Worldview_20160922` alone does not. The field contains the image basename, as in local matching's `vector_mask` filter. Every input image must match exactly one CSV row; missing or ambiguous matches fail before polygonization. Unused rows are allowed. The join column is excluded from copied attributes; other columns retain inferred numeric or text types, and empty metadata cells become null. Column names must be nonempty and unique ignoring case, and attributes must not conflict with `image_field_name`, `image_path`, `geometry`, or the GeoPackage `fid`. The CSV is read once in the parent process. Its attributes survive postprocessing and can be referenced by `weighted_seamline(rank_function=...)` or `markov_triangles(triangle_cost=...)`. See [ImageMetadata.csv](../examples/data_worldview/Input/ImageMetadata.csv) for illustrative WorldView values; replace them with your own measurements. When joining new metadata into an existing output, use `resume_from_outputs="no"` to regenerate it.
 
 The public functions consistently use `input_layer="footprints"` and `image_field_name="image"` where applicable. Creation and postprocessing write `output_layer="footprints"`; seamline methods write `output_layer="seamlines"`. Pass `input_layer=None` to read the first layer of an external vector file, or supply its actual layer name.
 
@@ -178,139 +178,139 @@ The maximum inscribed circle width measures the hole's thickest interior region:
 
 The simplifier is an **inward greedy adaptation** of the vertex-restricted shortcut idea in [Shortcut Hulls (Bonerath et al., 2021)](https://arxiv.org/abs/2106.13620). The paper's algorithm constructs outer hulls and optimizes globally; this implementation does neither. It uses a priority queue of vertex removals, cached area and coordinate arithmetic for shortcut costs and displacement, and a spatial index of boundary vertices for local inward-ear checks. It balances normalized area loss and perimeter savings and bounds cumulative shortcut displacement. A final validity and containment check retains the input if numerical degeneracies defeat the local checks. Exterior and hole rings retain at least three vertices. It therefore cannot expand the valid region or fill a cloud hole. It is a local heuristic, and may leave vertices that a global optimizer could remove. Geometry checks can still be costly for very detailed footprints. Smoothing may introduce vertices before simplification; shortcut endpoints come from the geometry entering the simplifier.
 
-`markov_triangles` (also `Seamline.markov_triangles` and the `markov_triangles` CLI command) labels an adaptive overlap mesh using a Markov random field, then merges overlapping quadtree mosaics. Its dependencies are included in the standard `pip install spectralmatch` installation.
+`markov_triangles` assigns valid mesh faces to images and minimizes the sum of two
+explicit cost expressions. Inputs must be registered, color-corrected rasters in
+a common projected CRS. Supplied valid-data footprints are never regenerated.
 
 ```python
 from spectralmatch import markov_triangles
 
 markov_triangles(
     input_images="images/*.tif",
-    input_polygons="cleaned.gpkg",  # Optional; omission polygonizes band-1 validity masks.
-    input_layer="footprints",
+    input_footprints="cleaned.gpkg",
     output_mask="seamlines.gpkg",
-    image_field_name="image",
-    mesh_max_edge_length_curve=[[0, 20], [100, 20], [400, 200], [500, 200]],
-    edge_variables_weights_gsds_bands=[
-        ["laplacian_difference", 1.0, ["native"], [1]],
-        ["laplacian_magnitude", 0.25, [100], [1]],
-        # ["costs.tif", 0.5, {"largest": [2, 8]}, [1]],
-    ],
-    # image_rank_function="{quality} - {cloud_cover}",  # Optional footprint attributes.
-    image_quality_weight=1.0,
+    triangle_cost="0",
+    edge_cost=('{stat:edge_length} * (laplacian_difference(gsds=["native"], bands=[1]) + '
+               '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))'),
+    mesh_max_edge_length_by_seam_distance={0: 200},
+    seam_exploration_fraction=0.1,
+    sampling_batch_memory_mb=256,
     image_threads=4,
 )
 ```
 
-`input_images` determines raster paths; footprint `image_path` attributes are not used to locate imagery. Supplied footprints are never regenerated. Their identifier field must match every input basename without extension, as with the other seamline methods: either the stored value contains the current basename, or the current basename retains the stored source stem. Matching is case-insensitive and literal; for example `folder/scene_A.tif` matches `scene_A`. Repeated matching features are dissolved and first-match attributes are used for ranking. Choose distinct names carefully: a short name can match multiple field values. Inputs must be registered, color corrected and share a projected CRS. Footprints must lie inside their corresponding rasters.
+There is no compatibility layer for the former distance-to-footprint curve, scalar mesh size, ranking/weight parameters,
+or `input_polygons` alias. Use `input_footprints`, `triangle_cost`, `edge_cost`,
+and `mesh_max_edge_length_by_seam_distance`. Pipeline calls expose the same names with the
+`markov_seamline_` prefix.
 
-Each term in `edge_variables_weights_gsds_bands` is `[name_or_path, weight, GSD selection, band selection]`. A single selection must be a plain one-item list, such as `["native"]`, `[100]`, or `[1]`. Two or more values require a reducer dictionary, such as `{"average": ["native", 4]}` or `{"largest": [1, 2, 3]}`. Reducers with only one value (for example `{"average": [1]}`) and multiple values without a reducer are rejected. Weights must be finite and nonnegative; **zero completely disables a term and its raster reads**. An empty list disables all raster costs. Reducers are `average`, `largest`, or `smallest`; band numbers start at 1. Each GSD must be a positive integer or `"native"`; floats and booleans are rejected. Integers are absolute pixel sizes in the projected CRS's linear units, not overview factors or fractions of raster dimensions. For example, `4` means four metres per pixel in a metre-based CRS. For the built-in Laplacian terms, `"native"` uses the smallest native pixel-axis length among all input images, giving the images a common comparison scale. For an external cost raster it uses that raster's own smallest pixel-axis length, or GDAL's suggested pixel size after reprojection to the working CRS. Resolved native sizes can be fractional. Selections such as `{"average": ["native", 4, 16]}` combine native and explicit scales. Repeating a variable in separate entries lets each scale receive its own weight.
+### Cost expressions
 
-| Variable | Cost when adjacent triangle labels differ |
+The objective is the sum of `triangle_cost` for every chosen face/image assignment
+plus `edge_cost` for every edge separating different images. Lower is better.
+Same-image edges cost zero. There are no implicit weights, area multipliers, rank
+reversals, or normalization. Weights and area dependence belong in the expressions.
+Triangle costs must be finite; edge costs must be finite and nonnegative.
+
+```python
+triangle_cost = "{stat:triangle_area} * (1 - {var:quality})"  # quality already in [0,1]
+edge_cost = ('laplacian_difference(gsds=["native"], bands=[1]) + '
+             '0.01 * {stat:edge_length}')
+# Optional persistent geometric preference:
+triangle_cost = "0.001 * {stat:triangle_area} * {stat:seed_distance}"
+```
+
+Triangle expressions accept `{var:field}`, image-level summaries such as
+`{mean:field}`, and the following statistics:
+
+| Statistic | Meaning |
 | --- | --- |
-| `laplacian_difference` | Absolute difference between the two image Laplacians, reduced over selected bands, then GSDs, then maximized along the shared edge. |
-| `laplacian_magnitude` | Absolute Laplacian of each image, reduced over bands, then GSDs, then maximized along the edge; the two image costs are averaged. This penalizes texture even where the images agree. |
-| Raster path | Direct raster values reduced over bands, then GSDs, then maximized along the edge. No derivatives or inter-image subtraction are applied. Samples must be finite and nonnegative. External costs may use a different CRS; GDAL reprojects them. |
+| `triangle_area` | Face area in squared projected units; forced faces may be polygons. |
+| `polygon_area` | Original source footprint area. |
+| `center_distance` | Distance to the original valid-footprint centroid, snapped onto valid coverage if necessary. |
+| `seed_distance` | Mesh-geodesic distance to that candidate's local low-coverage starting regions. |
+| `has_seed` | Whether a starting region is reachable for this candidate/component. |
+| `boundary_clearance` | Distance from the face's interior representative point to the candidate's valid boundary. |
+| `coverage_count` | Number of candidates fully eligible for the face. |
 
-Costs are summed after multiplication by their weights and are zero between equal labels. Values retain their original numeric units without automatic normalization; choose weights appropriate to the image and cost-raster ranges. The explicit default in the function signature uses difference weight `1` at `"native"` and magnitude weight `0.25` at GSD `100` in CRS units, both using band `1`. These single-value selections do not aggregate. These entries are literal defaults in the function signature; only `"native"` needs resolution metadata. Setting the magnitude weight to zero gives the difference-only objective. Resampling and discrete numerical choices need not reproduce another implementation's exact seam.
+Candidates without reachable seeds use the best available candidate distance as a
+finite fallback for `seed_distance`; `has_seed` distinguishes this case. This is
+neutral for positive distance penalties, not a literal distance to an absent seed.
+At parent levels seed/clearance statistics describe child mosaics or retained
+unused candidates. Metadata and source centers still refer to original images.
 
-GDAL average-resampled VRTs provide a common map-aligned grid for each requested GSD. The five-point Laplacian is `(east + west + north + south - 4 * center) / GSD²`. NumPy computes this stencil and the reductions in compiled array operations. GDAL pixel functions work on raster grids; applying them to child mosaics would require rasterizing their polygon ownership and could change behavior at boundaries, so the shared stencils retain the exact polygon sampling rules. Edge samples are spaced no farther apart than the smallest GSD in that term; these scales do not change the mesh. Raster values and validity masks are read in bounded 256-pixel windows, with up to 64 band windows cached per node. Before reading, requests are grouped by resolved GSD and source. The two built-in variables share one batch of Laplacians per candidate/GSD using the union of requested bands and coordinates; repeated external-raster terms similarly share direct samples. This also handles overlapping band lists, reordered bands, differing scale lists and `"native"` aliases that resolve to an explicit GSD. Each term retains its original sample locations and reducers, so adding another term does not change its cost. Grouping avoids relying on the window cache to share reads between terms, even when their requests span more than 64 windows. Overlapping nodes may still reread the same raster areas. Missing stencil neighbors extend the center value; valid slivers omitted by resampling at rotated edges use the native pixel. Invalid center samples inside footprints raise an error. Edges forced to use the same image on both sides are excluded before raster sampling. Remaining edges are sampled only for candidate images eligible on either side; samples, bands and GSDs are shared across cost terms. The solver must evaluate candidate edges before choosing the final seam. Laplacian neighborhoods and raster storage blocks still require surrounding pixel reads. Only automatic footprint generation polygonizes full raster validity masks.
+Edge expressions accept `{stat:edge_length}` and these raster functions:
 
-Parameters use `image_*` for image quality, `edge_*` for seam costs, `foreground_*` for protected polygons, `mesh_*` for triangles, `quadtree_*` for subdivision, and `solver_*` for optimization. Shared input/output, worker, logging and resume parameters retain their library names.
+| Function | Reduced per-edge cost |
+| --- | --- |
+| `laplacian_difference(gsds=["native"], bands=[1])` | Absolute inter-image Laplacian difference, reduced over bands, then scales, then maximized along the edge. |
+| `laplacian_magnitude(gsds=[100], bands=[1])` | Each image's absolute Laplacian reduced over bands/scales and maximized along the edge, then averaged between the two images. |
+| `raster_cost("cost.tif", gsds=["native"], bands=[1])` | Direct nonnegative raster samples, reduced over bands/scales and maximized along the edge. |
 
-`image_rank_function` uses the same field-expression evaluator as `weighted()`. Raw scores are saved as `quality_score` (null without a ranking expression). Scores are min-max normalized across all inputs into penalties from 0 for best to 1 for worst; equal scores incur zero penalty. `image_rank_descending=True` favors larger scores, and False favors smaller ones. Assigning a triangle to an image adds `image_quality_weight * triangle_area * quality_penalty` to the objective, so better images are encouraged to occupy more area. Composite child mosaics retain the original images' area-weighted penalties. A zero `image_quality_weight` removes this preference while retaining saved scores. Quality affects area ownership, independently of seam texture costs. Ownership is limited to whole eligible triangles, so even the best image may not receive its entire overlap footprint.
+Single selections use `[value]`; multiple values require a reducer dictionary,
+for example `gsds={"average": ["native", 4]}` or `bands={"largest": [1,2,3]}`.
+Reducers are `average`, `largest`, and `smallest`. Bands are one-based integers;
+GSDs are positive integer CRS distances or `"native"`. Native built-in sampling
+uses the finest input pixel-axis resolution; external rasters use their own
+resolution in the working CRS. Expressions support arithmetic, comparisons,
+conditionals, and the documented ranking math functions, compiled once for arrays.
+Arbitrary Python, attribute access, imports, and dynamic raster paths are rejected.
 
-For a spatial preference, explicitly add `{stat:center_distance}` to the Markov
-expression. The default remains `image_rank_function=None`; existing expressions
-without triangle statistics retain the image-level normalization described above.
+### Initialization and exploration
 
-```python
-image_rank_function = "{var:quality} - 0.01 * {stat:center_distance}"
+Only overlap areas need triangles. Irregular, reproducible interior points are
+connected with Delaunay triangulation. Coverage clipping and local constrained
+triangulation preserve required boundaries; no minimum-angle refinement is used.
+Single-source interiors remain whole polygons. A face needs at least one source
+covering it completely.
 
-# Optional: weight the complete score by the triangle's area.
-image_rank_function = (
-    "{stat:triangle_area} * ({var:quality} - 0.01 * {stat:center_distance})"
-)
-```
+Each quadtree node uses one uniform mesh. The largest value in
+`mesh_max_edge_length_by_seam_distance` sets the maximum overlap edge length
+in projected CRS units. The example uses `{0: 200}`. Earlier multi-entry
+mappings use the same maximum.
 
-`{var:quality}` reads the source image's attribute. `{stat:center_distance}` is
-calculated for each eligible triangle–image pair, from the triangle's centroid
-to the original source footprint's centroid. If the footprint centroid is outside
-valid coverage or in a hole, it is snapped to the nearest point on the valid
-footprint, including its boundary. Distances use the projected CRS's linear
-units (metres in a metre-based CRS), without image-radius normalization. With
-`image_rank_descending=True`, subtracting distance favors central portions of
-each image; `0.01` deducts one quality point per 100 CRS units.
+Geometric initialization uses locally least-covered regions within each connected
+candidate component. Distances grow along valid mesh adjacencies, never through
+ineligible faces. Seeds measure inward from their interface with the overlap.
+Equal distances prefer greater valid-footprint clearance, then the FIRST candidate
+in comparison order; image IDs are not sorted to break ties. Contained/identical
+images can start unused. Unreachable islands receive their own valid starting regions.
 
-`{stat:triangle_area}` is the current mesh triangle's area in squared projected
-CRS units. `{stat:polygon_area}` is the source polygon component's area, as used
-by coverage and weighted ranking; it does not change from triangle to triangle.
-The old `{stat:area_crs}` name is no longer supported.
+The initial seams are fully sampled. `seam_exploration_fraction` then permits
+sampling that fraction of remaining unmeasured candidate edges per node,
+rounded up. Zero preserves the initial assignment and one evaluates
+all remaining edges. Intermediate budgets sample boundaries of unused images and
+edges near the initial seam, reserving part of the budget to verify one proposed
+route. An image may not be tried under a limited budget.
+The solver estimates unmeasured edge costs from nearby measurements for the
+same candidate pair and verifies every edge of the proposed seam before
+accepting a lower-cost assignment. If verification exceeds the remaining
+budget, it keeps the initial assignment.
 
-Expressions containing `center_distance` or `triangle_area` use their raw scores
-without min-max normalization or automatic area weighting. Multiply the entire
-expression by `{stat:triangle_area}` to give triangles influence proportional to
-the ground they cover. Omitting it gives each triangle one contribution, so
-regions with more triangles can have more influence. The coefficient inside
-the expression balances quality against distance, while `image_quality_weight`
-multiplies the complete assignment cost relative to seam-edge costs. Zero weight
-skips triangle-statistic evaluation.
+Raster sample coordinates and five-point Laplacians are generated in bounded
+batches; even one long edge can span batches without changing sample positions or
+reduction order. Terms share bands/scales/sample reads within a batch. Only reduced,
+symmetric candidate-pair costs remain in RAM. `sampling_batch_memory_mb` is a
+conservative temporary-buffer target PER WORKER, not a cap on total memory: mesh,
+geometry, graph, GDAL caches and stored scalar costs are additional.
 
-Source centers, attributes and image-level summaries are fixed before quadtree
-clipping. At parent nodes, each child mosaic uses the original source image at
-the triangle centroid. Triangle centroids and distances are calculated in
-batches, and the expression is evaluated on arrays instead of once per triangle
-in Python. No statistic column is added to the input table. The output
-`quality_score` is null for these spatial expressions because their score varies
-across triangles. Coverage and weighted seamlines reject `center_distance` and
-`triangle_area` because they lack triangle context.
+Graph cuts find move-local solutions. Fully measured positive sums of metric edge
+terms use alpha expansion; provisional costs and other supported symmetric
+nonnegative expressions use alpha-beta swaps. Spatial estimates need not satisfy
+the triangle inequality. `solver_max_iterations=50` limits sweeps per exploration solve. Protected
+foreground regions are contracted before initialization and optimization; infeasible
+source coverage raises an error.
 
-Triangle size is controlled by a piecewise straight line:
+Quadtree defaults remain 16 images per leaf, 0.1 child overlap, and depth 8. Parents
+combine child mosaics and retain omitted original images as eligible candidates.
+The hierarchy still restricts some child decisions; this is not a global optimality
+guarantee. Each node has a three-million-face safety budget. Parallel workers operate
+on separate nodes; the final root uses one worker.
 
-```python
-mesh_max_edge_length_curve=[[0, 20], [100, 20], [400, 200], [500, 200]],
-```
-
-Each point is `[distance from a footprint boundary, maximum triangle edge length]`
-in projected CRS units. Every supplied point lies on the line. Adjacent points
-are joined with straight segments, and the value stays constant before the first
-and after the last point. Any number of points is accepted, including one for
-constant sizing. Distances must be nonnegative and strictly increasing; edge
-lengths must be positive and nondecreasing.
-
-In a metre-based CRS this example uses 20 m edges through distance 100 m, grows
-linearly to 200 m edges at distance 400 m, and stays at 200 m thereafter. `None`
-uses this default profile. There is no curve fitting, cubic smoothing, or separate
-area/angle control.
-
-Graph cuts optimize the mesh edges, not every original pixel boundary. Alpha
-expansion finds a move-local minimum, not necessarily a global minimum.
-`smallest`-reduced differences can violate metric assumptions, so they use
-alpha-beta swaps. `foreground_path` and optional `foreground_layer` forbid seams
-through protected interiors by contracting intersecting edges; infeasible
-protection raises an error.
-
-Adaptive meshing partitions exact coverage into regions with constant eligible sources.
-Single-source regions remain fixed polygonal faces, including their holes; they
-need no interior triangulation. Overlapping regions use adaptive square subdivisions
-and diagonals, with constrained triangulation of their exact boundary intersections.
-Every source-eligibility boundary is retained, so thin overlaps are not lost through
-centroid ownership tests. The curve gives an upper sizing bound, not a minimum
-edge size: clipping may create much shorter edges. A conservative distance bound over each cell determines
-its diagonal length; boundary clipping can create shorter edges and small angles.
-There is no recursive angle refinement. Boundary simplification is used only to
-accelerate distance queries, with its tolerance included in the conservative bound;
-it never changes the actual coverage polygons. Parent sizing also references the
-original footprints clipped to the node. This is spatial refinement by distance,
-not iterative seam-convergence refinement, and it does not guarantee an optimal
-seam. Graph cuts still optimize the available mesh edges.
-
-Raster sampling subtracts the map-space origin before converting coordinates to
-pixels. Invalid samples within 256 coordinate-scale floating-point steps of a
-footprint boundary may be retried a tiny distance inside the same polygon. This
-automatic tolerance is independent of mesh sizing and sampling GSD. Valid bands
-are preserved; genuine interior NoData still raises an error identifying the
-raster, coordinate, selected bands and sampling scale.
-
-`solver_max_iterations=50` limits graph-cut sweeps per node and warns when reached. Quadtree defaults are `quadtree_max_images_per_leaf=16`, `quadtree_overlap=0.1`, and `quadtree_max_depth=8`; `quadtree_max_depth=0` optimizes one global mesh. Each completed child acts as a virtual image at its parent. Each node has a three-million-face safety budget. Exceeding it raises an error requesting larger edge lengths in the profile. `image_threads=None` runs serially, a positive integer or `"cpu"` selects local processes, and `concurrent_processing_backend="dask"` with `dask_scheduler` uses the shared Dask executor. Parallelism is across quadtree nodes; a single root node uses one worker. GDAL reads and warps use one thread within each node to avoid inheriting an unusable thread pool from earlier raster stages. With `debug_logs=True`, mesh construction, adjacency, raster sampling, graph cuts and polygon merging report progress and elapsed time. Files must be accessible to all workers. The parent alone writes the output, and `.incomplete` markers prevent reuse after failures. `resume_from_outputs` accepts `"no"`, `"yes"`, and `"validate"`.
+The existing coordinate-roundoff tolerance, native fallback sampling, genuine
+NoData errors, output staging, and completed-output reuse remain in effect.
+`debug_logs=True` reports mesh and measured-edge counts. The parent writes the
+GeoPackage; incomplete markers prevent reuse after failure. Reuse modes remain
+`"no"`, `"yes"`, and `"validate"`.
 
 ::: spectralmatch.seamline.Seamline

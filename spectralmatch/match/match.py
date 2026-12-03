@@ -26,6 +26,7 @@ from ..utils import (
     _set_gdal_workers,
     _resolve_gdal_dtype,
     compute_overviews,
+    compute_resolution,
     _get_gdal_bounds,
     _gdal_dtype_str_to_enum,
 )
@@ -47,11 +48,18 @@ from .local_block_adjustment import (
     _compute_reference_blocks,
     _download_block_map,
     _apply_adjustment_process_image as _apply_local_adjustment_process_image,
-    _compute_block_size,
+    _resolve_block_grid,
 )
 
 
+from .hm_mog import hm_mog
+from .spatial_latent_change import spatial_latent_change
+
+
 class Match:
+    hm_mog = staticmethod(hm_mog)
+    spatial_latent_change = staticmethod(spatial_latent_change)
+
     @staticmethod
     def _setup_images(
         *,
@@ -385,9 +393,8 @@ Returns:
 
         uses_pif = pif_method == "flood_from_match_points"
         local_pif_statistics = uses_pif and pif_stats_scope == "matched_windows"
-        # PIF solves its own overlap/anchor statistics. Preserve traditional
-        # whole-image statistics only when the caller actually saves them.
-        need_whole_statistics = not uses_pif or (bool(save_adjustments) and not local_pif_statistics)
+        # Whole-image statistics are only needed when exporting adjustment metadata.
+        need_whole_statistics = bool(save_adjustments) and not local_pif_statistics
         all_overlap_stats = {}
         if load_adjustments:
             for name_i, model_entry in loaded_model.items():
@@ -645,7 +652,7 @@ Returns:
         dask_scheduler: Universal.DaskScheduler = None,
         window_size: Universal.WindowSize = None,
         save_as_cog: Universal.SaveAsCog = False,
-        number_of_blocks: int | Tuple[int, int] | Literal["coefficient_of_variation"] = 100,
+        number_of_blocks: int | Tuple[int, int] | str = 100,
         alpha: float = 1.0,
         correction_method: Literal["gamma", "linear", "offset"] = "offset",
         save_block_maps: Tuple[str, str] | None = None,
@@ -679,7 +686,7 @@ Args:
     dask_scheduler: Existing Dask scheduler as ("file", path) or ("address", address).
     window_size (int | None): Output image tile size. Defaults to input image tile size.
     save_as_cog (bool): If True, saves output as a Cloud-Optimized GeoTIFF using proper band and block order.
-    number_of_blocks (int | tuple | Literal["coefficient_of_variation"]): int as a target of blocks per image, tuple to set manually set total blocks width and height, coefficient_of_variation to find the number of blocks based on this metric.
+    number_of_blocks: Target grid, e.g. "3cnt" (blocks per input image), "100crs" (cell side in CRS units), or "[3,3]grd" (rows, columns over the canvas). Positive integers, (rows, columns) and "coefficient_of_variation" are also supported. Loaded block maps retain their grid.
     alpha (float, optional): Blending factor between reference and local means. Defaults to 1.0.
     correction_method (Literal["gamma", "linear", "offset"], optional): Local correction method. Defaults to "gamma". Offset is commended for images with negative values.
     save_block_maps (tuple[str, str] | None): (reference_tif, local_tif_template), e.g. ('reference.tif', 'blocks/$.tif'); '$' becomes the image basename; None disables saving.
@@ -812,13 +819,15 @@ Returns:
                 )
 
         if not load_block_maps:
-            if isinstance(number_of_blocks, int):
-                num_row, num_col = _compute_block_size(input_image_paths, number_of_blocks, bounds_canvas_coords)
-            elif isinstance(number_of_blocks, tuple):
-                num_row, num_col = number_of_blocks
-            else:
+            mode, target = MatchValidation.parse_block_target(number_of_blocks)
+            if mode == "coefficient_of_variation":
                 num_row, num_col = _compute_mosaic_coefficient_of_variation(
                     input_image_paths, nodata_val, debug_logs
+                )
+            else:
+                num_row, num_col = _resolve_block_grid(
+                    mode, target, len(input_image_paths), bounds_canvas_coords,
+                    compute_resolution(input_image_paths, "highest"),
                 )
         else:
             num_row, num_col = loaded_num_row, loaded_num_col

@@ -490,6 +490,32 @@ class Match:
                 )
 
     @staticmethod
+    def parse_block_target(value):
+        """Return (mode, target) for the local block grid."""
+        from .overlap_sampling import parse_sample_quota
+
+        if isinstance(value, str):
+            value = value.strip()
+            if value == "coefficient_of_variation":
+                return "coefficient_of_variation", None
+            if value.endswith("grd"):
+                grid = re.fullmatch(r"\[\s*(\d+)\s*,\s*(\d+)\s*\]\s*grd", value)
+                if grid:
+                    value = tuple(map(int, grid.groups()))
+        if isinstance(value, (tuple, list)):
+            if len(value) == 2 and all(type(n) is int and n > 0 for n in value):
+                return "grid", tuple(value)
+        else:
+            try:
+                quota = parse_sample_quota(value, "number_of_blocks")
+            except ValueError:
+                pass
+            else:
+                return ("count", quota) if isinstance(quota, int) else ("crs", quota[1])
+        raise ValueError("number_of_blocks expects a positive count (3cnt), a cell side "
+                         "(100crs), a [rows, columns] grid ([3,3]grd), or coefficient_of_variation.")
+
+    @staticmethod
     def _validate_local_block_adjustment(
         *,
         number_of_blocks=_UNSET,
@@ -500,18 +526,7 @@ class Match:
         override_bounds_canvas_coords=_UNSET,
     ):
         if number_of_blocks is not _UNSET:
-            if not (
-                isinstance(number_of_blocks, int)
-                or (
-                    isinstance(number_of_blocks, tuple)
-                    and len(number_of_blocks) == 2
-                    and all(isinstance(i, int) for i in number_of_blocks)
-                )
-                or number_of_blocks == "coefficient_of_variation"
-            ):
-                raise ValueError(
-                    "number_of_blocks must be an int, a (width, height) tuple, or 'coefficient_of_variation'."
-                )
+            Match.parse_block_target(number_of_blocks)
 
         if alpha is not _UNSET:
             if not isinstance(alpha, (float, int)):

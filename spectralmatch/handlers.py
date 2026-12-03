@@ -1,5 +1,6 @@
 from .utils_progress import reports_progress
 import os
+import math
 import warnings
 import re
 from wcmatch import glob
@@ -371,6 +372,8 @@ def _check_raster_requirements(
 
     datasets = [gdal.Open(p, gdal.GA_ReadOnly) for p in input_image_paths]
 
+    if not datasets:
+        raise ValueError("At least one input raster is required.")
     ref_ds = datasets[0]
     ref_crs = ref_ds.GetProjectionRef()
     ref_count = ref_ds.RasterCount
@@ -395,7 +398,9 @@ def _check_raster_requirements(
         if check_nodata:
             for b in range(ref_count):
                 nd = ds.GetRasterBand(b + 1).GetNoDataValue()
-                if nd != ref_nodata[b]:
+                both_nan = (nd is not None and ref_nodata[b] is not None
+                            and math.isnan(nd) and math.isnan(ref_nodata[b]))
+                if nd != ref_nodata[b] and not both_nan:
                     raise ValueError(f"Fail: Image {i}, band {b+1} has different nodata value.")
 
     if debug_logs:

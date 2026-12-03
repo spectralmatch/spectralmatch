@@ -24,6 +24,8 @@ PipelineStep = Literal[
     "joint_coregistration",
     "global_regression",
     "local_block_adjustment",
+    "hm_mog",
+    "spatial_latent_change",
     "align",
     "create_footprints",
     "postprocess_footprints",
@@ -38,6 +40,8 @@ PIPELINE_STEP_ORDER: tuple[PipelineStep, ...] = (
     "align",
     "global_regression",
     "local_block_adjustment",
+    "hm_mog",
+    "spatial_latent_change",
     "create_footprints",
     "postprocess_footprints",
     "voronoi_center_seamline",
@@ -51,6 +55,8 @@ MULTI_RASTER_STEPS = {
     "joint_coregistration",
     "global_regression",
     "local_block_adjustment",
+    "hm_mog",
+    "spatial_latent_change",
     "align",
     "mask",
 }
@@ -68,6 +74,8 @@ STEP_TEMP_OUTPUTS = {
     "joint_coregistration": os.path.join("coregistered"),
     "global_regression": os.path.join("global"),
     "local_block_adjustment": os.path.join("local"),
+    "hm_mog": "hm_mog",
+    "spatial_latent_change": "spatial_latent_change",
     "align": os.path.join("aligned"),
     "mask": os.path.join("clip"),
     "create_footprints": os.path.join("seamline", "Footprints.gpkg"),
@@ -163,6 +171,19 @@ def pipeline(
     global_regression_pif_load_ties: str | None = None,
     global_regression_pif_save_inz: str | None = None,
     global_regression_build_overviews: bool = False,
+    spatial_latent_change_reference_index: int = 1,
+    spatial_latent_change_number_of_blocks: str | int | tuple[int, int] = "500crs",
+    spatial_latent_change_max_samples: int = 8192,
+    spatial_latent_change_max_iterations: int = 10,
+    spatial_latent_change_uniform_share: float = 0.0,
+    spatial_latent_change_input_footprints: str | list[str] | None = None,
+    spatial_latent_change_vector_mask: Universal.VectorMask = None,
+    spatial_latent_change_build_overviews: bool = False,
+    hm_mog_reference_index: int = 1,
+    hm_mog_max_samples: int = 65536,
+    hm_mog_max_iterations: int = 10,
+    hm_mog_vector_mask: Universal.VectorMask = None,
+    hm_mog_build_overviews: bool = False,
     local_block_adjustment_vector_mask: Universal.VectorMask = None,
     local_block_adjustment_number_of_blocks: int | Tuple[int, int] | Literal["coefficient_of_variation"] = 100,
     local_block_adjustment_alpha: float = 1.0,
@@ -211,16 +232,14 @@ def pipeline(
     markov_seamline_input_layer: str | None = "footprints",
     markov_seamline_output_layer: str = "seamlines",
     markov_seamline_image_field_name: str = "image",
-    markov_seamline_image_rank_function: str | None = None,
-    markov_seamline_image_rank_descending: bool = True,
-    markov_seamline_image_quality_weight: float = 1.0,
-    markov_seamline_edge_variables_weights_gsds_bands: list = [
-        ["laplacian_difference", 1.0, ["native"], [1]],
-        ["laplacian_magnitude", 0.25, [100], [1]],
-    ],
+    markov_seamline_triangle_cost: str = "0",
+    markov_seamline_edge_cost: str = ('{stat:edge_length} * (laplacian_difference(gsds=["native"], bands=[1]) + '
+                                     '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))'),
     markov_seamline_foreground_path: str | None = None,
     markov_seamline_foreground_layer: str | None = None,
-    markov_seamline_mesh_max_edge_length_curve: list | None = None,
+    markov_seamline_mesh_max_edge_length_by_seam_distance: dict = {0: 200},
+    markov_seamline_seam_exploration_fraction: float = 0.1,
+    markov_seamline_sampling_batch_memory_mb: float = 256,
     markov_seamline_quadtree_max_images_per_leaf: int = 16,
     markov_seamline_quadtree_overlap: float = 0.1,
     markov_seamline_quadtree_max_depth: int = 8,
@@ -293,17 +312,17 @@ def pipeline(
         markov_seamline_input_layer: Defaults to "footprints" for explicit footprints; None selects their first layer. When using preceding footprints, the default or None inherits their layer name.
         markov_seamline_output_layer: Output polygon layer name; defaults to "seamlines".
         markov_seamline_image_field_name: Footprint field containing each input basename without extension as a substring; matching pieces are dissolved using first-match attributes; defaults to "image".
-        markov_seamline_image_rank_function: Optional footprint expression with {var:field} and {summary:field} placeholders; None disables quality preference and saves null scores.
-        markov_seamline_image_rank_descending: True favors larger quality scores, False favors smaller scores; defaults to True.
-        markov_seamline_image_quality_weight: Nonnegative multiplier of assigned area times globally min-max-normalized quality penalty; zero removes quality preference; defaults to 1.
-        markov_seamline_edge_variables_weights_gsds_bands: Terms [name_or_path, nonnegative weight, GSD selection, band selection]; use [value] for one value or {"average" | "largest" | "smallest": [values]} for two or more; GSDs are positive integers in CRS units or "native", bands are one-based integers; defaults weight difference 1 at "native" and magnitude 0.25 at GSD 100, both on band 1; zero disables a term.
+        markov_seamline_triangle_cost: Raw per-face/image expression; lower is better, default "0".
+        markov_seamline_edge_cost: Raw per-cut-edge expression; defaults to native Laplacian difference plus 0.25 times magnitude at 100 CRS units.
         markov_seamline_foreground_path: Optional polygon mask forbidding seams through protected interiors; infeasible coverage raises ValueError.
         markov_seamline_foreground_layer: Optional layer in foreground_path; None reads the default layer.
-        markov_seamline_mesh_max_edge_length_curve: Distance/maximum-edge-length points joined by straight segments with constant endpoint extensions, in projected CRS units. None uses [[0,20],[100,20],[400,200],[500,200]].
+        markov_seamline_mesh_max_edge_length_by_seam_distance: Distance-to-size mapping in projected CRS units. The largest size sets the uniform mesh.
+        markov_seamline_seam_exploration_fraction: Additional fresh-edge fraction per mesh pass (0.1).
+        markov_seamline_sampling_batch_memory_mb: Temporary sample-buffer target per worker (256).
         markov_seamline_quadtree_max_images_per_leaf: Positive label-count target for quadtree leaves; defaults to 16.
         markov_seamline_quadtree_overlap: Child-block overlap fraction in (0, 0.5); defaults to 0.1.
         markov_seamline_quadtree_max_depth: Nonnegative quadtree subdivision limit; defaults to 8.
-        markov_seamline_solver_max_iterations: Positive graph-cut sweep limit per node; defaults to 50; reaching the limit warns.
+        markov_seamline_solver_max_iterations: Positive graph-cut sweep limit per solve; defaults to 50; reaching the limit warns.
         merge_rasters_output_tiles: Create GeoTIFF tiles with gdal_retile in shared_output_image_path instead of a single GeoTIFF, default False.
         joint_coregistration_resolution: Shared pixel size strategy (highest, average, lowest), positive int or float pixel size in CRS units, or None to preserve native resolution.
         joint_coregistration_moving_tie_method: Matcher between non-fixed inputs: 'orb' (default) or 'elastix'.
@@ -596,6 +615,51 @@ def pipeline(
                     step_name, current_images, temp_dir
                 )
 
+            elif step_name in {"hm_mog", "spatial_latent_change"}:
+                if step_name == "spatial_latent_change":
+                    matcher = Match.spatial_latent_change
+                    matching = dict(reference_index=spatial_latent_change_reference_index,
+                                    number_of_blocks=spatial_latent_change_number_of_blocks,
+                                    max_samples=spatial_latent_change_max_samples,
+                                    max_iterations=spatial_latent_change_max_iterations,
+                                    uniform_share=spatial_latent_change_uniform_share,
+                                    vector_mask=spatial_latent_change_vector_mask,
+                                    input_footprints=spatial_latent_change_input_footprints,
+                                    build_overviews=spatial_latent_change_build_overviews)
+                else:
+                    matcher = Match.hm_mog
+                    matching = dict(reference_index=hm_mog_reference_index, max_samples=hm_mog_max_samples,
+                                    max_iterations=hm_mog_max_iterations, vector_mask=hm_mog_vector_mask,
+                                    build_overviews=hm_mog_build_overviews)
+                output_images = (
+                    shared_output_image_path
+                    if is_last_step
+                    else _step_temp_output(step_name, temp_dir)
+                )
+                current_images = matcher(
+                    input_images=current_images,
+                    output_images=output_images,
+                    calculation_dtype=shared_calculation_dtype,
+                    output_dtype=shared_output_dtype,
+                    debug_logs=shared_debug_logs,
+                    custom_nodata_value=shared_custom_nodata_value,
+                    cache=shared_cache,
+                    image_threads=shared_image_threads,
+                    io_threads=shared_io_threads,
+                    tile_threads=shared_tile_threads,
+                    concurrent_processing_backend=shared_concurrent_processing_backend,
+                    dask_scheduler=shared_dask_scheduler,
+                    window_size=shared_window_size,
+                    save_as_cog=shared_save_as_cog,
+                    **matching,
+                    window_scales=shared_window_scales,
+                    resume_from_outputs=shared_resume_from_steps,
+                )
+                results[step_name] = current_images
+                step_cleanup_paths = _collect_step_cleanup_paths(
+                    step_name, current_images, temp_dir
+                )
+
             elif step_name == "align":
                 output_images = (
                     shared_output_image_path
@@ -825,13 +889,13 @@ def pipeline(
                     input_layer=input_layer,
                     output_layer=markov_seamline_output_layer,
                     image_field_name=markov_seamline_image_field_name,
-                    image_rank_function=markov_seamline_image_rank_function,
-                    image_rank_descending=markov_seamline_image_rank_descending,
-                    image_quality_weight=markov_seamline_image_quality_weight,
-                    edge_variables_weights_gsds_bands=markov_seamline_edge_variables_weights_gsds_bands,
+                    triangle_cost=markov_seamline_triangle_cost,
+                    edge_cost=markov_seamline_edge_cost,
                     foreground_path=markov_seamline_foreground_path,
                     foreground_layer=markov_seamline_foreground_layer,
-                    mesh_max_edge_length_curve=markov_seamline_mesh_max_edge_length_curve,
+                    mesh_max_edge_length_by_seam_distance=markov_seamline_mesh_max_edge_length_by_seam_distance,
+                    seam_exploration_fraction=markov_seamline_seam_exploration_fraction,
+                    sampling_batch_memory_mb=markov_seamline_sampling_batch_memory_mb,
                     quadtree_max_images_per_leaf=markov_seamline_quadtree_max_images_per_leaf,
                     quadtree_overlap=markov_seamline_quadtree_overlap,
                     quadtree_max_depth=markov_seamline_quadtree_max_depth,

@@ -503,21 +503,18 @@ class Seamline:
         input_images: Universal.SearchFolderOrListFiles,
         output_mask: str,
         *,
-        input_polygons: str | None = None,
         input_footprints: str | None = None,
         input_layer: str | None = "footprints",
         output_layer: str = "seamlines",
         image_field_name: str = "image",
-        image_rank_function: str | None = None,
-        image_rank_descending: bool = True,
-        image_quality_weight: float = 1.0,
-        edge_variables_weights_gsds_bands: list = [
-            ["laplacian_difference", 1.0, ["native"], [1]],
-            ["laplacian_magnitude", 0.25, [100], [1]],
-        ],
+        triangle_cost: str = "0",
+        edge_cost: str = ('{stat:edge_length} * (laplacian_difference(gsds=["native"], bands=[1]) + '
+                          '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))'),
         foreground_path: str | None = None,
         foreground_layer: str | None = None,
-        mesh_max_edge_length_curve: list | None = None,
+        mesh_max_edge_length_by_seam_distance: dict = {0: 200},
+        seam_exploration_fraction: float = 0.1,
+        sampling_batch_memory_mb: float = 256,
         quadtree_max_images_per_leaf: int = 16,
         quadtree_overlap: float = 0.1,
         quadtree_max_depth: int = 8,
@@ -531,53 +528,54 @@ class Seamline:
         validity_writing_postfix: str | None = None,
         compression: bool = True,
     ) -> str:
-        """Optimize triangle-MRF seamlines through overlapping quadtree mosaics, extending Yang et al. (2022; doi:10.1109/LGRS.2022.3166347).
+        """Optimize seams on one uniform mesh per quadtree node.
 
-        Requires registered, color-corrected rasters in a common projected CRS.
+        ``triangle_cost`` is a restricted arithmetic expression evaluated per
+        eligible face/image. ``edge_cost`` is evaluated per cut edge/image pair.
+        Their sums form the objective, with no implicit weights or normalization.
+        Same-image adjacencies always cost zero. Edge costs must be nonnegative.
 
-        Args:
-            input_images: Raster folder, glob or path list; basenames without extensions must be unique.
-            output_mask: Output GeoPackage path, distinct from input vectors; stores image identifiers, image_path and raw quality_score (null for triangle-dependent expressions).
-            input_footprints: Optional current valid-data footprint file; preferred common name.
-            input_polygons: Legacy alias for input_footprints. Optional valid-data footprints; None polygonizes band-1 GDAL masks, while supplied polygons must match every image and are never regenerated.
-            input_layer: Input footprint layer name; None selects the first layer. Defaults to "footprints".
-            output_layer: Output polygon layer name; defaults to "seamlines".
-            image_field_name: Footprint field containing each input basename without extension as a substring; matching pieces are dissolved using first-match attributes; defaults to "image".
-            image_rank_function: Optional expression with {var:field} and {summary:field} placeholders. Adding {stat:center_distance} or {stat:triangle_area} evaluates it per triangle: center_distance is the raw projected distance to the original footprint's centroid, snapped to valid coverage if needed; triangle_area is triangle area in squared CRS units. These expressions control area weighting explicitly and have no radius or score normalization. None disables quality preference and saves null scores.
-            image_rank_descending: True favors larger quality scores, False favors smaller scores; defaults to True.
-            image_quality_weight: Nonnegative multiplier of assigned area times globally min-max-normalized quality penalty, or raw triangle expression costs when using {stat:center_distance} or {stat:triangle_area}; zero removes quality preference; defaults to 1.
-            edge_variables_weights_gsds_bands: Terms [name_or_path, nonnegative weight, GSD selection, band selection]; use [value] for one value or {"average" | "largest" | "smallest": [values]} for two or more; GSDs are positive integers in CRS units or "native", bands are one-based integers; defaults weight difference 1 at "native" and magnitude 0.25 at GSD 100, both on band 1; zero disables a term.
-            foreground_path: Optional polygon mask forbidding seams through protected interiors; infeasible coverage raises ValueError.
-            foreground_layer: Optional layer in foreground_path; None reads the default layer.
-            mesh_max_edge_length_curve: One or more [distance from footprint boundary, maximum edge length] points in projected CRS units, joined by straight segments with constant endpoint extensions. Distances must be nonnegative and strictly increasing; edge lengths positive and nondecreasing. None uses [[0,20],[100,20],[400,200],[500,200]]. A single point gives constant sizing. Only shared-source regions are triangulated; single-source interiors are assigned directly. A three-million-face safety budget remains per node.
-            quadtree_max_images_per_leaf: Positive label-count target for quadtree leaves; defaults to 16.
-            quadtree_overlap: Child-block overlap fraction in (0, 0.5); defaults to 0.1.
-            quadtree_max_depth: Nonnegative quadtree subdivision limit; defaults to 8.
-            solver_max_iterations: Positive graph-cut sweep limit per node; defaults to 50; reaching the limit warns.
-            image_threads: Local worker count, "cpu" or None for serial execution; defaults to None.
-            concurrent_processing_backend: "process_pool" for local workers or "dask" for an existing cluster; defaults to "process_pool".
-            dask_scheduler: Dask connection as ("file", path) or ("address", address); requires image_threads=None; defaults to None.
-            debug_logs: Print node sizes and processing details; defaults to False.
-            resume_from_outputs: "no" recomputes, "yes" reuses existing output, "validate" checks the requested polygon layer; incomplete outputs always recompute.
+        Triangle fields: ``{var:field}``, ``{mean:field}`` (and other metadata
+        summaries), and ``{stat:triangle_area}``, ``{stat:center_distance}``,
+        ``{stat:polygon_area}``, ``{stat:seed_distance}``, ``{stat:has_seed}``,
+        ``{stat:boundary_clearance}``, ``{stat:coverage_count}``.
+        Edge fields: ``{stat:edge_length}``. Raster functions:
+        ``laplacian_difference(gsds=["native"], bands=[1])``,
+        ``laplacian_magnitude(gsds=[100], bands=[1])``, and
+        ``raster_cost("cost.tif", gsds=["native"], bands=[1])``.
+        Multiple GSDs/bands require an average/largest/smallest reducer dictionary.
 
-        Returns:
-            str: Written GeoPackage containing disjoint per-image polygons covering the supplied footprints.
+        Initialization grows through valid mesh coverage from locally least-covered
+        regions. Distance ties prefer greater footprint clearance, then the first
+        candidate in comparison order. Contained candidates remain eligible later.
+        No raster samples are needed for initialization.
 
-        Notes:
-            Built-in variables are "laplacian_difference" and "laplacian_magnitude"; an external raster path selects direct costs; defaults use one GSD and band each without aggregation.
-            "native" uses the finest input-image pixel size for built-in costs, or the external raster's pixel size in the working CRS; repeated GSD/band requests share sampling and Laplacians within each node.
-            GDAL average-resampled VRTs supply windowed samples; vectorized five-point Laplacians divide by GSD squared and extend missing neighbors with the center value.
-            Difference costs reduce absolute inter-image Laplacian differences over bands then scales, then take the maximum sample cost along each edge; magnitude reduces each image's absolute Laplacian identically, then averages the two edge values.
-            External rasters supply direct nonnegative finite costs, reduced over bands, scales and edge samples without derivatives; all edge terms are zero for equal labels and their weighted sum is minimized alongside quality penalties.
-            Repeat a variable with different GSD lists to weight scales separately; costs retain their numeric units without automatic normalization.
-            The default mesh follows the combined footprint; only faces lacking a complete source are split along internal image boundaries. Curve mode uses adaptive square subdivisions, splits every source-eligibility boundary exactly, and triangulates only shared regions. Forced regions remain polygonal faces; their assignment cannot change. Original node footprints also guide parent mesh distances, so child tessellation is not the sole sizing reference.
-            Edges forced to one image are not sampled; other edges read costs only for images eligible on either side.
-            Alpha expansion finds a move-local minimum; smallest-reduced differences use alpha-beta swaps because their costs need not satisfy the triangle inequality.
+        mesh_max_edge_length_by_seam_distance: The largest edge length in this
+            mapping sets the uniform mesh size in projected CRS units.
+        seam_exploration_fraction: Fraction of remaining candidate edges to sample
+            after measuring the initial seams. Zero keeps the initial assignment.
+            One measures every candidate edge. Proposed cuts require measured costs.
+        sampling_batch_memory_mb: Positive per-worker temporary sample-buffer target,
+            not a total process limit. Raw samples are released after each batch;
+            reduced pair costs stay in RAM. Long edges span multiple batches.
+        quadtree_max_images_per_leaf: Candidate-count target (default 16).
+        quadtree_overlap: Fraction of parent width/height shared by children (0,.5).
+        quadtree_max_depth: Maximum subdivision depth (default 8).
+        solver_max_iterations: Maximum graph-cut sweeps per exploration solve (50).
+
+        input_images: Raster paths/glob with distinct basenames, registered and
+            color-corrected in a common projected CRS.
+        input_footprints: Valid-data polygons, or None to derive them from rasters.
+        input_layer/output_layer: Input footprint and output seamline layer names.
+        image_field_name: Image identifier attribute (default "image").
+        foreground_path/foreground_layer: Optional protected polygons; seams cannot
+            cross them. Infeasible constraints raise an error.
+        output_mask: Output GeoPackage, distinct from input files.
+        image_threads/concurrent_processing_backend/dask_scheduler: Native executor
+            controls; VHR supplies its workflow-owned executor.
+        debug_logs: Print meshing, measured-edge counts, and solver stages.
+        resume_from_outputs: "no", "yes", or "validate" for completed output reuse.
         """
-        if input_footprints is not None:
-            if input_polygons is not None:
-                raise ValueError("Pass input_footprints or the legacy input_polygons, not both")
-            input_polygons = input_footprints
         _print_step_start("markov_triangles")
         _validate_polygon_output(output_mask, output_layer)
         Universal._validate(
@@ -591,25 +589,30 @@ class Seamline:
             image_field_name=image_field_name,
             input_layer=input_layer,
             output_layer=output_layer,
-            rank_descending=image_rank_descending,
+            rank_descending=True,
         )
-        if input_polygons is not None:
-            SeamlineValidation._validate_weighted_seamline(
-                input_polygons=input_polygons
-            )
-        if image_rank_function is not None:
-            SeamlineValidation._validate_weighted_seamline(
-                rank_function=image_rank_function
-            )
+        if input_footprints is not None:
+            SeamlineValidation._validate_weighted_seamline(input_polygons=input_footprints)
+        from ._markov_cost import CostExpression
+        from ._delaunay_mesh import validate_curve
+        triangle_expression = CostExpression(triangle_cost, "triangle")
+        edge_expression = CostExpression(edge_cost, "edge")
+        mesh_max_edge_length_by_seam_distance = validate_curve(mesh_max_edge_length_by_seam_distance)
+        if (isinstance(seam_exploration_fraction, bool)
+                or not isinstance(seam_exploration_fraction, (int, float))
+                or not math.isfinite(seam_exploration_fraction)
+                or not 0 <= seam_exploration_fraction <= 1):
+            raise ValueError("seam_exploration_fraction must be between zero and one")
+        if (isinstance(sampling_batch_memory_mb, bool)
+                or not isinstance(sampling_batch_memory_mb, (int, float))
+                or not math.isfinite(sampling_batch_memory_mb) or sampling_batch_memory_mb <= 0):
+            raise ValueError("sampling_batch_memory_mb must be finite and positive")
         if isinstance(image_threads, bool):
             raise ValueError(
                 "image_threads must be a positive integer, 'cpu', or None."
             )
-        from ._adaptive_mesh import validate_edge_curve
-        mesh_max_edge_length_curve = validate_edge_curve(mesh_max_edge_length_curve).tolist()
         for name, value, allow_zero in [
             ("quadtree_overlap", quadtree_overlap, False),
-            ("image_quality_weight", image_quality_weight, True),
         ]:
             if (
                 isinstance(value, bool)
@@ -630,7 +633,6 @@ class Seamline:
                 raise ValueError(f"{name} must be an integer >= {minimum}.")
         if quadtree_overlap >= 0.5:
             raise ValueError("quadtree_overlap must be less than 0.5.")
-        _markov._variables(edge_variables_weights_gsds_bands)
         if image_field_name in {"geometry", "image_path", "quality_score"}:
             raise ValueError(
                 "image_field_name must differ from geometry, image_path and quality_score."
@@ -649,7 +651,7 @@ class Seamline:
             )
         if resume_from_outputs not in {"no", "yes", "validate"}:
             raise ValueError("resume_from_outputs must be 'no', 'yes', or 'validate'.")
-        for path in [input_polygons, foreground_path]:
+        for path in [input_footprints, foreground_path]:
             if path is not None and os.path.realpath(path) == os.path.realpath(
                 output_mask
             ):
@@ -673,7 +675,7 @@ class Seamline:
                 )
             frame = _prepare_footprints(
                 input_images,
-                input_polygons,
+                input_footprints,
                 input_layer,
                 image_field_name,
                 image_threads,
@@ -681,35 +683,9 @@ class Seamline:
                 dask_scheduler,
             )
             candidates, paths, terms = _markov._sources(
-                frame, image_field_name, edge_variables_weights_gsds_bands
+                frame, image_field_name, edge_expression.specifications
             )
-            scores = dict.fromkeys(paths)
-            quality = dict.fromkeys(paths, 0.0)
-            triangle_ranking = None
-            if image_rank_function is not None:
-                _, _, _, statistics = _parse_rank_expression(image_rank_function)
-                if {"center_distance", "triangle_area"}.intersection(statistics.values()):
-                    triangle_ranking = _markov._triangle_rank_context(
-                        frame, image_field_name, image_rank_function, image_rank_descending
-                    )
-            if image_rank_function is not None and triangle_ranking is None:
-                ranked = _rank_polygons(
-                    frame, image_field_name, image_rank_function, image_rank_descending, split_components=False
-                )
-                scores = dict(zip(ranked[image_field_name], ranked.weighted_score))
-                lo, hi = min(scores.values()), max(scores.values())
-                if hi > lo:
-                    scale = max(abs(lo), abs(hi))
-                    lo, hi = lo / scale, hi / scale
-                    quality = {
-                        name: (
-                            (hi - score / scale)
-                            if image_rank_descending
-                            else (score / scale - lo)
-                        )
-                        / (hi - lo)
-                        for name, score in scores.items()
-                    }
+            triangle_context = triangle_expression.context(frame, image_field_name)
             foreground = Polygon()
             if foreground_path is not None:
                 mask = _read_polygons(foreground_path, foreground_layer)
@@ -732,7 +708,6 @@ class Seamline:
                 "properties": {
                     image_field_name: "str",
                     "image_path": "str",
-                    "quality_score": "float",
                 },
             }
             with _PolygonWriter(
@@ -742,30 +717,29 @@ class Seamline:
                 for level in reversed(levels):
                     args = []
                     for key, bounds, source in level:
-                        mesh_boundaries = [geometry.boundary for candidate in source for geometry in candidate.values()]
+                        original = source
                         if key in children:
                             source = [completed.pop(child) for child in children[key]]
+                            present = {name for candidate in source for name in candidate}
+                            # Preserve omitted originals for later activation at parent levels.
+                            source.extend({name: geometry for name, geometry in candidate.items() if name not in present}
+                                          for candidate in original
+                                          if any(name not in present for name in candidate))
                         names = {name for candidate in source for name in candidate}
-                        node_ranking = None
-                        if triangle_ranking is not None:
-                            node_ranking = {
-                                **triangle_ranking,
-                                "images": {name: triangle_ranking["images"][name] for name in names},
-                            }
                         args.append(
                             (
                                 source,
                                 {name: paths[name] for name in names},
                                 terms,
                                 foreground.intersection(box(*bounds)),
-                                {name: quality[name] for name in names},
-                                image_quality_weight,
+                                triangle_context,
+                                edge_cost,
                                 frame.crs.to_wkt(),
                                 solver_max_iterations,
                                 debug_logs,
-                                node_ranking,
-                                mesh_max_edge_length_curve,
-                                mesh_boundaries,
+                                mesh_max_edge_length_by_seam_distance,
+                                seam_exploration_fraction,
+                                sampling_batch_memory_mb,
                             )
                         )
                     results = _run_image_tasks(
@@ -782,13 +756,12 @@ class Seamline:
                     completed.update(
                         (node[0], result) for node, result in zip(level, results)
                     )
-                for name, geometry in sorted(completed["root"].items()):
+                for name, geometry in completed["root"].items():
                     writer.write(
                         MultiPolygon(_polygon_parts(geometry)),
                         {
                             image_field_name: name,
                             "image_path": paths[name],
-                            "quality_score": scores[name],
                         },
                     )
                 if writer.count == 0:

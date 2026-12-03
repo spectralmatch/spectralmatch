@@ -12,6 +12,8 @@ STEPS = [
     ("joint_coregistration", "joint_coregistration", chain, "joint_coregistration"),
     ("align", "align_rasters", chain, "align_rasters"),
     ("global_regression", "global_regression", chain.Match, "global_regression"),
+    ("spatial_latent_change", "spatial_latent_change", chain.Match, "spatial_latent_change"),
+    ("hm_mog", "hm_mog", chain.Match, "hm_mog"),
     ("local_block_adjustment", "local_block_adjustment", chain.Match, "local_block_adjustment"),
     ("create_footprints", "create_footprints", chain.Seamline, "create_footprints"),
     ("postprocess_footprints", "postprocess_footprints", chain.Seamline, "postprocess_footprints"),

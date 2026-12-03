@@ -112,17 +112,14 @@ def test_csv_metadata_drives_markov_image_quality(tmp_path, images, metadata):
     result = markov_triangles(
         images,
         str(tmp_path / "markov.gpkg"),
-        input_polygons=source,
-        image_rank_function="{quality_score} - {cloud_cover}",
-        edge_variables_weights_gsds_bands=[],
-        mesh_max_edge_length_curve=[[0, 4]],
+        input_footprints=source,
+        triangle_cost="-{stat:triangle_area} * ({var:quality_score} - {var:cloud_cover})",
+        edge_cost="0", seam_exploration_fraction=1,
+        mesh_max_edge_length_by_seam_distance={0: 4},
     )
     ranked = gpd.read_file(result, layer="seamlines").set_index("image")
-    assert ranked.loc["scene_1", "quality_score"] == 85
-    assert ranked.loc["scene_0", "quality_score"] == 35
     assert ranked.loc["scene_1"].geometry.area > ranked.loc["scene_0"].geometry.area
     assert ranked.geometry.area.sum() == pytest.approx(384)
-
 
 @pytest.mark.parametrize(
     "contents,message",

@@ -57,7 +57,8 @@ result = pipeline(
     shared_input_images="matched_images",
     shared_output_image_path="mosaic.tif",
     steps=("create_footprints", "markov_seamline", "mask", "merge"),
-    markov_seamline_mesh_max_edge_length_curve=[[0, 20], [100, 20], [400, 200], [500, 200]],
+    markov_seamline_mesh_max_edge_length_by_seam_distance={0: 200},
+    markov_seamline_seam_exploration_fraction=0.1,
 )
 ```
 

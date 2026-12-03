@@ -224,7 +224,7 @@ postprocess_footprints(
 # )
 
 # Option 3: Optimize triangle seamlines using image texture, inter-image differences, and image level metadata.
-# GSDs are positive integer CRS distances (metres here) or "native", independent of mesh_max_edge_length_curve.
+# GSDs are positive integer CRS distances (metres here) or "native", independent of mesh sizing.
 # Omit input_footprints to generate valid-data footprints automatically.
 # Single GSDs/bands use [value]; multiple values require a reducer, e.g. {"average": ["native", 4]}.
 markov_triangles(
@@ -234,15 +234,13 @@ markov_triangles(
     input_layer="footprints",
     output_mask=seamlines_path,
     image_field_name="image",
-    mesh_max_edge_length_curve=[[0, 20], [100, 20], [400, 200], [500, 200]],
-    edge_variables_weights_gsds_bands=[
-        ["laplacian_difference", 0.7, ["native"], [1]],
-        ["laplacian_magnitude", 1.0, ["native"], {"largest": [1, 2, 3]}],
-        # ["/path/to/costs.tif", 0.5, {"largest": [2, 8]}, [1]],
-    ],
-    # image_rank_function="{quality_score} - {cloud_cover} + 0.1 * {sun_elevation} - 0.2 * {off_nadir_angle}",
-    # image_rank_descending=True,
-    # image_quality_weight=1.0,
+    mesh_max_edge_length_by_seam_distance={0: 200},
+    seam_exploration_fraction=0.1,
+    sampling_batch_memory_mb=256,
+    triangle_cost="0",
+    edge_cost=('0.7 * laplacian_difference(gsds=["native"], bands=[1]) + '
+               'laplacian_magnitude(gsds=["native"], bands={"largest": [1, 2, 3]})'),
+    # Example triangle_cost: "{stat:triangle_area} * {stat:seed_distance}"
     # foreground_path="/path/to/protected_objects.gpkg",
     # foreground_layer="objects",
     image_threads=image_threads,

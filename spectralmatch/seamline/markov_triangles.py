@@ -27,18 +27,13 @@ except ImportError:
     maxflow = None
 
 from .footprints import _polygon_parts
-from .weighted_seamline import (
-    _evaluate_weighted_expression,
-    _parse_rank_expression,
-    _rank_context,
-)
 from ..utils_logging import _print_line
 
 _LAPLACIAN_VARIABLES = {"laplacian_difference", "laplacian_magnitude"}
 
 
-# Bound memory independently of the requested edge-length profile.
-_MAX_ADAPTIVE_FACES = 3_000_000
+# Bound mesh size independently of pixel-sampling batches.
+_MAX_MESH_FACES = 3_000_000
 
 
 def _geometry_roundoff(geometry):
@@ -46,14 +41,12 @@ def _geometry_roundoff(geometry):
     return 32 * np.spacing(max(1.0, *map(abs, geometry.bounds)))
 
 
-def _mesh(coverages, edge_length_curve=None, boundary_reference=None, progress=None):
-    """Mesh overlap choices by edge length; directly assign single-source regions."""
-    from ._adaptive_mesh import adaptive_mesh, validate_edge_curve
-
-    curve = validate_edge_curve(edge_length_curve)
+def _mesh(coverages, edge_length=20, progress=None):
+    """One uniform Delaunay pass, used by geometry tests and diagnostics."""
+    from ._delaunay_mesh import DelaunayMesh
     precision = _geometry_roundoff(unary_union(coverages))
-    return adaptive_mesh(coverages, curve, precision, _MAX_ADAPTIVE_FACES,
-                         boundary_reference, progress)
+    mesh = DelaunayMesh(coverages, precision, _MAX_MESH_FACES)
+    return mesh.build(edge_length, progress=progress)
 
 
 def _adjacency(faces):
@@ -141,7 +134,7 @@ def _variables(specification):
     """Validate weighted terms without modifying the specification or opening disabled rasters."""
     if not isinstance(specification, (list, tuple)):
         raise ValueError(
-            "edge_variables_weights_gsds_bands must be a list of four-item terms."
+            "Raster cost selections must be a list of four-item terms."
         )
     terms = []
     for term in specification:
@@ -551,115 +544,47 @@ def _shared_samples(candidates, paths, plans, terms, crs, edge_visibility=None):
     return groups
 
 
-def _edge_costs(candidates, paths, segments, terms, crs, edge_visibility=None):
-    """Build independent weighted costs from shared samples, reducing bands then scales then maximizing along edges."""
-    prepared, upper_bound = [], 0.0
-    plans = {
-        spacing: _edge_samples(segments, spacing)
-        for spacing in {min(term[3]) for term in terms}
-    }
-    groups = _shared_samples(candidates, paths, plans, terms, crs, edge_visibility)
-    for variable, weight, scale_reducer, scales, band_reducer, bands in terms:
-        source = None if variable in _LAPLACIAN_VARIABLES else variable
-        spacing = min(scales)
-        starts, sample_edges, _ = plans[spacing]
-        values = []
-        for gsd in scales:
-            group = groups[source, gsd]
-            indices = group["indices"][spacing]
-            channels = [group["bands"][band] for band in bands]
-            values.append(group["values"][..., indices[:, None], channels])
-        values = np.asarray(values)
-        if variable == "laplacian_magnitude":
-            values = _reduce(
-                _reduce(np.abs(values), band_reducer, axis=3), scale_reducer, axis=0
-            )
-            values = np.maximum.reduceat(values, starts, axis=1)
-            bound = values.max(axis=0).sum()
-        elif variable == "laplacian_difference":
-            bound = np.maximum.reduceat(
-                np.ptp(values, axis=1).max(axis=(0, 2)), starts
-            ).sum()
-        else:
-            values = np.maximum.reduceat(
-                _reduce(_reduce(values, band_reducer, axis=2), scale_reducer, axis=0),
-                starts,
-            )
-            bound = values.sum()
-        prepared.append(
-            (
-                variable,
-                weight,
-                scale_reducer,
-                band_reducer,
-                values,
-                starts,
-                sample_edges,
-            )
-        )
-        upper_bound += weight * bound
-    if not math.isfinite(upper_bound):
-        raise ValueError("Nonfinite seam costs; check raster values, weights and GSDs.")
-
+def _edge_costs(candidates, paths, segments, terms, crs, edge_visibility=None, memory_mb=256):
+    """Reduce samples in bounded batches; closures retain scalar pair costs only."""
+    from ._markov_sampling import all_term_costs
+    pair_count = len(candidates) * (len(candidates) - 1) // 2
+    table = np.zeros((len(segments), pair_count))
+    values = all_term_costs(candidates, paths, segments, terms, crs, edge_visibility, memory_mb)
+    for term, value in zip(terms, values):
+        table += term[1] * value
     def cost(left, right):
-        total = np.zeros(len(segments))
-        for (
-            variable,
-            weight,
-            scale_reducer,
-            band_reducer,
-            values,
-            starts,
-            sample_edges,
-        ) in prepared:
-            if variable == "laplacian_difference":
-                samples = np.arange(len(sample_edges))
-                difference = np.abs(
-                    values[:, left[sample_edges], samples]
-                    - values[:, right[sample_edges], samples]
-                )
-                reduced = _reduce(
-                    _reduce(difference, band_reducer, axis=2), scale_reducer, axis=0
-                )
-                term = np.maximum.reduceat(reduced, starts)
-            elif variable == "laplacian_magnitude":
-                term = (
-                    values[left, np.arange(len(segments))]
-                    + values[right, np.arange(len(segments))]
-                ) / 2
-            else:
-                term = values
-            total += weight * term * (left != right)
-        return total
-
-    nonmetric = any(
-        v == "laplacian_difference" and "smallest" in (sr, br)
-        for v, _, sr, _, br, _ in terms
-    )
-    return cost, upper_bound, nonmetric
+        lo, hi = np.minimum(left, right), np.maximum(left, right)
+        result = np.zeros(len(segments))
+        different = lo != hi
+        result[different] = table[np.flatnonzero(different), (hi*(hi-1)//2+lo)[different]]
+        return result
+    nonmetric = any(v == "laplacian_difference" and "smallest" in (sr, br)
+                    for v, _, sr, _, br, _ in terms)
+    return cost, table.max(axis=1).sum() if pair_count else 0., nonmetric
 
 
 def _binary_cut(unary, edges, weights):
     """Solve a submodular binary energy and return the nodes assigned to its second state."""
     unary = unary - unary.min(axis=1, keepdims=True)
     graph = maxflow.Graph[float](len(unary), len(edges))
-    graph.add_nodes(len(unary))
-    for node, (keep, switch) in enumerate(unary):
-        graph.add_tedge(node, float(switch), float(keep))
-    for (a, b), weight in zip(edges, weights):
-        graph.add_edge(int(a), int(b), float(weight), float(weight))
+    nodes = graph.add_nodes(len(unary))
+    graph.add_grid_tedges(nodes, unary[:, 1], unary[:, 0])
+    graph.add_edges(edges[:, 0], edges[:, 1], weights, weights)
     graph.maxflow()
-    return graph.get_grid_segments(np.arange(len(unary)))
+    return graph.get_grid_segments(nodes)
 
 
 def _alpha_expansion(
-    visible, edges, cost, upper_bound, max_iterations, unary=None, swap=False
+    visible, edges, cost, upper_bound, max_iterations, unary=None, swap=False, initial_labels=None
 ):
     """Minimize assignment and pair costs by alpha expansion, or alpha-beta swaps for nonmetric reducers; convergence is move-local."""
     if not visible.any(axis=1).all():
         raise ValueError("No image covers a mesh face or foreground component.")
     unary = np.zeros(visible.shape) if unary is None else unary
-    labels = np.where(visible, unary, np.inf).argmin(axis=1)
+    labels = (np.where(visible, unary, np.inf).argmin(axis=1) if initial_labels is None
+              else np.asarray(initial_labels, dtype=int).copy())
+    if not visible[np.arange(len(labels)), labels].all():
+        raise ValueError("Initial labels violate source coverage")
     nodes = np.arange(len(labels))
     left, right = edges.T
     energy = float(unary[nodes, labels].sum() + cost(labels[left], labels[right]).sum())
@@ -716,40 +641,6 @@ def _alpha_expansion(
     return labels
 
 
-def _triangle_rank_context(frame, image_field_name, expression, descending):
-    """Freeze original image attributes, summaries and snapped footprint centers.
-
-    Only serializable values travel to workers; each node compiles its expression
-    once and evaluates arrays of triangle distances, never one Python eval per face.
-    """
-    _, variables, summaries, statistics = _rank_context(frame, expression)
-    if "gap_coverage_fraction" in statistics.values():
-        raise ValueError("stat:gap_coverage_fraction requires create_footprints coverage ranking.")
-    if "polygon_area" in statistics.values() and any(
-        geometry.geom_type == "MultiPolygon" and len(geometry.geoms) > 1
-        for geometry in frame.geometry
-    ):
-        raise ValueError("stat:polygon_area ranks individual polygon components; image-level quality ranking cannot assign separate scores to a MultiPolygon.")
-    coordinates = None
-    if "center_distance" in statistics.values():
-        geometries = frame.geometry.array
-        centers = shapely.centroid(geometries)
-        outside = ~shapely.covers(geometries, centers)
-        centers[outside] = shapely.get_point(
-            shapely.shortest_line(centers[outside], geometries[outside]), -1
-        )
-        coordinates = shapely.get_coordinates(centers)
-    images = {}
-    for index, (_, row) in enumerate(frame.iterrows()):
-        images[row[image_field_name]] = {
-            "center": coordinates[index] if coordinates is not None else None,
-            "attributes": {field: row[field] for field in variables.values()},
-            "polygon_area": float(row.geometry.area) if "polygon_area" in statistics.values() else None,
-        }
-    return {"expression": expression, "descending": descending,
-            "summaries": summaries, "images": images}
-
-
 def _triangle_centroids(faces):
     """Use vertex means for triangles, avoiding cancellation in overlay slivers."""
     coordinates = shapely.get_coordinates(faces)
@@ -767,7 +658,7 @@ def _triangle_centroids(faces):
 
 def _triangle_sources(candidate, coordinates, precision=None):
     """Resolve original mosaic sources in one spatial query, including roundoff slivers."""
-    names = sorted(candidate)
+    names = list(candidate)
     geometries = [candidate[name] for name in names]
     points = shapely.points(coordinates)
     tree = STRtree(geometries)
@@ -789,170 +680,118 @@ def _triangle_sources(candidate, coordinates, precision=None):
     return names, owners
 
 
-def _triangle_rank_unaries(faces, visible, candidates, components, allowed, ranking, weight):
-    """Batch raw scores; expressions explicitly control triangle-area weighting."""
-    expression = ranking["expression"]
-    code, variables, _, statistics = _parse_rank_expression(expression, vectorized=True)
-    composite = any(len(candidate) > 1 for candidate in candidates)
-    coordinates = (_triangle_centroids(faces)
-                   if "center_distance" in statistics.values() or composite
-                   else None)
-    # Match the node-wide precision used by _mesh, rather than the smaller
-    # coordinate scale of an individual source within a child mosaic.
-    precision = (32 * np.spacing(max(1., *map(abs, shapely.total_bounds(faces))))
-                 if composite else None)
-    areas = shapely.area(faces) if "triangle_area" in statistics.values() else None
+def _triangle_unaries(faces, visible, candidates, components, allowed, context,
+                      distances, has_seed, clearance):
+    from ._markov_cost import CostExpression
+    expression = CostExpression(context["expression"], "triangle")
     unary = np.zeros(allowed.shape)
-    multiplier = -weight if ranking["descending"] else weight
-    variable = allowed.sum(axis=1)[components] > 1
+    if not (expression.fields or expression.stats or expression.summaries):
+        expression.evaluate(1)  # Validate even a constant expression.
+        return unary  # Any constant contributes equally to every feasible assignment.
+    coordinates = _triangle_centroids(faces)
+    outside = ~shapely.covers(faces, shapely.points(coordinates))
+    if outside.any():
+        coordinates[outside] = shapely.get_coordinates(shapely.point_on_surface(np.asarray(faces, dtype=object)[outside]))
+    areas = shapely.area(faces)
     for label, candidate in enumerate(candidates):
-        # Fixed regions contribute only a constant. Their polygon centroids may
-        # lie outside a concave source; no source lookup or score is needed.
-        eligible = np.flatnonzero(variable & visible[:, label] & allowed[components, label])
+        eligible = np.flatnonzero(visible[:, label] & allowed[components, label])
         if not len(eligible):
             continue
-        # A child mosaic contributes the original image at the triangle centroid,
-        # just as point sampling selects a source within a composite candidate.
-        if len(candidate) > 1:
-            names, sources = _triangle_sources(candidate, coordinates[eligible], precision)
-        else:
-            names, sources = list(candidate), np.zeros(len(eligible), dtype=int)
-        for source, name in enumerate(names):
-            indices = eligible[sources == source]
+        names, owners = (_triangle_sources(candidate, coordinates[eligible])
+                         if len(candidate) > 1 else (list(candidate), np.zeros(len(eligible), dtype=int)))
+        for owner, name in enumerate(names):
+            indices = eligible[owners == owner]
             if not len(indices):
                 continue
-            image = ranking["images"][name]
-            distance = None
-            if "center_distance" in statistics.values():
-                offset = coordinates[indices] - image["center"]
-                distance = np.hypot(offset[:, 0], offset[:, 1])
-            calculated = {
-                symbol: (distance if statistic == "center_distance" else
-                         areas[indices] if statistic == "triangle_area" else image["polygon_area"])
-                for symbol, statistic in statistics.items()
+            stats = {
+                "triangle_area": areas[indices],
+                "polygon_area": context["areas"][name],
+                "center_distance": np.linalg.norm(coordinates[indices] - context["centers"][name], axis=1),
+                "seed_distance": distances[components[indices], label],
+                "has_seed": has_seed[components[indices], label],
+                "boundary_clearance": clearance[components[indices], label],
+                "coverage_count": visible[indices].sum(axis=1),
             }
-            try:
-                scores = _evaluate_weighted_expression(
-                    image["attributes"], code, variables,
-                    {**ranking["summaries"], **calculated}, expression,
-                    array_size=len(indices),
-                )
-            except ValueError as exc:
-                raise ValueError(f"Cannot rank image {name!r} for triangles: {exc}") from exc
-            np.add.at(unary[:, label], components[indices], multiplier * scores)
-    # A constant per graph vertex leaves every labeling's relative energy unchanged and
-    # keeps graph capacities nonnegative. It does not divide or normalize scores.
+            values = expression.evaluate(len(indices), attributes=context["attributes"][name],
+                                         stats=stats, summaries=context["summaries"])
+            np.add.at(unary[:, label], components[indices], values)
     unary -= np.where(allowed, unary, np.inf).min(axis=1, keepdims=True)
     unary[~allowed] = 0
-    if not np.isfinite(unary).all():
-        raise ValueError("Nonfinite triangle ranking costs; reduce image_quality_weight or expression values.")
     return unary
 
 
-def _solve_node(
-    candidates,
-    paths,
-    terms,
-    foreground,
-    quality,
-    quality_weight,
-    crs,
-    max_iterations,
-    debug_logs,
-    triangle_ranking=None,
-    mesh_max_edge_length_curve=None,
-    mesh_boundary_reference=None,
-):
-    """Optimize triangle labels with raster edge costs, protected regions and image ranking."""
+def _solve_node(candidates, paths, terms, foreground, triangle_context, edge_expression,
+                crs, max_iterations, debug_logs, mesh_max_edge_length_by_seam_distance=None,
+                seam_exploration_fraction=.1, sampling_batch_memory_mb=256):
+    """Solve one seam graph for this node."""
+    from ._delaunay_mesh import DelaunayMesh, DEFAULT_CURVE
+    from ._markov_cost import CostExpression
+    from ._markov_exploration import initialize, explore
+    from ._markov_sampling import expression_costs
     if len(candidates) == 1:
         return candidates[0]
     started = perf_counter()
-
     def progress(message):
-        """Flush stage progress with elapsed time when debugging is enabled."""
         if debug_logs:
-            _print_line(
-                f"Triangle MRF: {message} | elapsed={perf_counter() - started:.1f}s"
-            )
-
-    progress(f"building mesh for {len(candidates)} candidate images/mosaics")
+            _print_line(f"Triangle MRF: {message} | elapsed={perf_counter()-started:.1f}s")
     coverages = [unary_union(list(candidate.values())) for candidate in candidates]
-    faces, visible = _mesh(coverages, mesh_max_edge_length_curve,
-                           mesh_boundary_reference, progress if debug_logs else None)
-    progress(f"{len(faces)} faces ({int((visible.sum(axis=1) > 1).sum())} shared triangles); finding shared edges")
+    precision = _geometry_roundoff(unary_union(coverages))
+    mesh = DelaunayMesh(coverages, precision, _MAX_MESH_FACES)
+    expression = CostExpression(edge_expression, "edge")
+    curve = DEFAULT_CURVE if mesh_max_edge_length_by_seam_distance is None else mesh_max_edge_length_by_seam_distance
+    edge_length = max(curve.values())
+    progress(f"building mesh for {len(candidates)} candidates at edge length {edge_length:g}")
+    faces, visible = mesh.build(edge_length, progress=progress)
+    progress("finding shared edges")
     edges, segments = _adjacency(faces)
-    progress(f"{len(edges)} shared edges; applying constraints and image quality")
-    blocked = np.array(
-        [
-            not foreground.is_empty and segment.intersection(foreground).length > 0
-            for segment in segments
-        ],
-        dtype=bool,
-    )
+    blocked = np.array([not foreground.is_empty and segment.intersection(foreground).length > 0
+                        for segment in segments], dtype=bool)
     links = edges[blocked]
-    graph = coo_matrix(
-        (np.ones(len(links)), (links[:, 0], links[:, 1])),
-        shape=(len(faces), len(faces)),
-    ).tocsr()
-    count, components = connected_components(graph, directed=False)
-    allowed = np.ones((count, len(candidates)), dtype=bool)
-    np.logical_and.at(allowed, components, visible)
+    graph = coo_matrix((np.ones(len(links)), (links[:,0],links[:,1])),
+                       shape=(len(faces),len(faces))).tocsr()
+    count, components = connected_components(graph,directed=False)
+    allowed = np.ones((count,len(candidates)),dtype=bool)
+    np.logical_and.at(allowed,components,visible)
     if not allowed.any(axis=1).all():
-        raise ValueError(
-            "Foreground constraints are infeasible: no single image or child mosaic covers a connected protected region."
-        )
-    unary = np.zeros(allowed.shape)
-    if triangle_ranking is not None and quality_weight:
-        unary = _triangle_rank_unaries(
-            faces, visible, candidates, components, allowed, triangle_ranking, quality_weight
-        )
-    elif quality_weight and any(quality.values()):
-        for label, candidate in enumerate(candidates):
-            for face_index in np.flatnonzero(visible[:, label]):
-                penalty = sum(
-                    faces[face_index].intersection(geometry).area * quality[name]
-                    for name, geometry in candidate.items()
-                )
-                unary[components[face_index], label] += quality_weight * penalty
-    keep = components[edges[:, 0]] != components[edges[:, 1]]
+        raise ValueError("Foreground constraints are infeasible: no single image covers a protected region")
+    keep = components[edges[:,0]] != components[edges[:,1]]
     edges = components[edges[keep]]
-    segments = [segment for segment, retain in zip(segments, keep) if retain]
-    # Edges forced to the same label cannot become seams. Remove them before
-    # generating sample locations or opening any raster costs.
-    can_cut = (
-        np.any(allowed[edges[:, 0]] != allowed[edges[:, 1]], axis=1)
-        | (allowed[edges[:, 0]].sum(axis=1) > 1)
-    )
+    segments = [segment for segment,retain in zip(segments,keep) if retain]
+    grouped_faces = faces if count == len(faces) else [
+        unary_union([faces[i] for i in np.flatnonzero(components==group)]) for group in range(count)]
+    initial,distances,has_seed,clearance = initialize(grouped_faces,allowed,coverages,edges,segments)
+    unary = _triangle_unaries(faces,visible,candidates,components,allowed,triangle_context,
+                              distances,has_seed,clearance)
+    del distances,has_seed,clearance,grouped_faces,graph
+    can_cut = (np.any(allowed[edges[:,0]] != allowed[edges[:,1]],axis=1)
+               | (allowed[edges[:,0]].sum(axis=1)>1))
     edges = edges[can_cut]
-    segments = [segment for segment, retain in zip(segments, can_cut) if retain]
-    if len(edges) and terms:
-        progress(
-            f"sampling raster costs for {len(edges)} candidate seam edges and {len(terms)} variables"
-        )
-        edge_visibility = allowed[edges[:, 0]] | allowed[edges[:, 1]]
-        cost, bound, swap = _edge_costs(
-            candidates, paths, segments, terms, crs, edge_visibility
-        )
-        progress("optimizing labels with graph cuts")
-        labels = _alpha_expansion(
-            allowed, edges, cost, bound, max_iterations, unary=unary, swap=swap
-        )[components]
-    else:
-        labels = np.where(allowed, unary, np.inf).argmin(axis=1)[components]
+    segments = [segment for segment,retain in zip(segments,can_cut) if retain]
+    eligibility = allowed[edges[:,0]] | allowed[edges[:,1]]
+    progress(f"{len(edges)} candidate edges")
+    progress("sampling raster costs in bounded batches")
+    def evaluate(indexes):
+        return expression_costs(candidates, paths, [segments[i] for i in indexes], terms, crs,
+                                eligibility[indexes], expression, sampling_batch_memory_mb)
+
+    progress("optimizing labels with measured costs")
+    labels,measured = explore(allowed,edges,segments,initial,unary,seam_exploration_fraction,
+                               evaluate,expression.metric,max_iterations,progress,
+                               length_power=expression.length_power)
+    cut = labels[edges[:,0]] != labels[edges[:,1]]
+    if not measured[cut].all():
+        raise RuntimeError("The selected seam has unmeasured edges")
+    labels = labels[components]
+    progress(f"{measured.sum()} measured edges; selected seams validated")
+    incumbent = [shapely.set_precision(unary_union([face for face,owner in zip(faces,labels) if owner==label]),precision)
+                 for label in range(len(candidates))]
     progress("merging labeled triangles into image polygons")
     pieces = {}
-    for label, candidate in enumerate(candidates):
-        selected = unary_union(
-            [face for face, owner in zip(faces, labels) if owner == label]
-        )
-        for name, geometry in candidate.items():
+    for candidate,selected in zip(candidates,incumbent):
+        for name,geometry in candidate.items():
             part = selected.intersection(geometry)
             if part.area > 0:
-                pieces.setdefault(name, []).extend(_polygon_parts(part))
-    result = {name: unary_union(parts) for name, parts in pieces.items()}
-    if triangle_ranking is not None:
-        # Worker serialization drops GEOS precision metadata. Clear it in serial
-        # execution too, so parent meshes and spatial scores use the same geometry.
-        result = {name: set_precision(geometry, 0) for name, geometry in result.items()}
+                pieces.setdefault(name,[]).extend(_polygon_parts(part))
+    result = {name:shapely.set_precision(unary_union(parts),0) for name,parts in pieces.items()}
     progress(f"completed {len(result)} image polygons")
     return result

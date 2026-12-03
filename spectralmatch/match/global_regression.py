@@ -13,7 +13,9 @@ from osgeo import gdal
 gdal.UseExceptions()
 from typing import List, Dict
 from numpy import ndarray
-from scipy.optimize import least_squares
+from scipy.cluster.hierarchy import DisjointSet
+from scipy.linalg import null_space
+from scipy.optimize import LinearConstraint, minimize
 
 from ..handlers import _existing_outputs_are_reusable
 from ..overlap_windows import _reference_overlap_window
@@ -24,132 +26,97 @@ from ..utils import _create_masked_vrt, _create_masked_vrts, _resolve_window_siz
 CONSTRAINT_COLUMN_WIDTH = 10
 
 
+# Keep the affine transform strictly increasing, including at an active bound.
+_MIN_GLOBAL_GAIN = 1e-3
+
+
+def _fit_component(matrix, members):
+    """Fit one connected component, centering on its included model scenes."""
+    n = len(members)
+    identity = np.tile([1., 0.], n)
+    constraints = np.zeros((2, 2 * n))
+    constraints[0, 0::2] = members
+    constraints[1, 1::2] = members
+    constraints /= np.count_nonzero(members)
+
+    # Scale the offset variable into the same numerical range as the gain.
+    # The common scale factor leaves the least-squares objective unchanged.
+    gain_norm = np.max(np.abs(matrix[:, 0::2]))
+    offset_norm = np.max(np.abs(matrix[:, 1::2]))
+    scale = gain_norm / offset_norm if gain_norm and offset_norm else 1.
+    design = matrix.copy()
+    design[:, 1::2] *= scale
+    design /= max(np.abs(design).max(), np.finfo(float).tiny)
+
+    basis = null_space(constraints)
+    adjustment = np.linalg.lstsq(design @ basis, -(design @ identity), rcond=None)[0]
+    params = identity + basis @ adjustment
+    if np.any(params[0::2] < _MIN_GLOBAL_GAIN):
+        # Most fits have an interior optimum. Only conflicting overlap moments
+        # need the bounded quadratic solve. Both centering equations stay exact.
+        hessian = design.T @ design
+        bounds = [(_MIN_GLOBAL_GAIN, None), (None, None)] * n
+        result = minimize(
+            lambda x: 0.5 * x @ hessian @ x, identity,
+            jac=lambda x: hessian @ x, method="SLSQP", bounds=bounds,
+            constraints=LinearConstraint(constraints, [1., 0.], [1., 0.]),
+            options={"ftol": 1e-12, "maxiter": max(200, 4 * n)},
+        )
+        if not result.success:
+            raise RuntimeError(f"Global radiometric fit failed: {result.message}")
+        params = result.x
+    params[1::2] *= scale
+    return params
+
+
 def _solve_global_model(
-    num_bands: int,
-    num_total: int,
-    all_image_names: list[str],
-    included_names: list[str],
-    input_image_names: list[str],
-    all_overlap_stats: dict,
-    all_whole_stats: dict,
-    custom_mean_factor: float,
-    custom_std_factor: float,
-    overlapping_pairs: tuple[tuple[str, str], ...],
-    debug_logs: bool,
-    apply_size_weighting: bool = False,
-) -> np.ndarray:
-    """
-    Computes global radiometric normalization parameters (scale and offset) for each image and band using least squares regression.
-
-    Args:
-        num_bands: Number of image bands.
-        num_total: Total number of images (including loaded).
-        all_image_names: Ordered list of all image names.
-        included_names: Subset of images used to constrain the model.
-        input_image_names: Names of input images to apply normalization to.
-        all_overlap_stats: Pairwise overlap statistics per band.
-        all_whole_stats: Whole-image stats (mean, std) per band.
-        custom_mean_factor: Weight for mean constraints.
-        custom_std_factor: Weight for std constraints.
-        overlapping_pairs: Pairs of overlapping images.
-        debug_logs: If True, prints debug information.
-        apply_size_weighting (bool): Whether to use the overlap size to weight its influence.
-
-    Returns:
-        np.ndarray: Adjustment parameters of shape (bands, 2 * num_images, 1).
-    """
-
-    # prune zero-size overlaps
-    valid_pairs = []
-
-    for i, j in overlapping_pairs:
-        stats = all_overlap_stats.get(i, {}).get(j)
-        if not stats or not any(b["size"] > 0 for b in stats.values()):
-            all_overlap_stats.get(i, {}).pop(j, None)
-            all_overlap_stats.get(j, {}).pop(i, None)
-            continue
-        valid_pairs.append((i, j))
-
-    overlapping_pairs = tuple(valid_pairs)
-
-    # Calculate
-    all_params = np.zeros((num_bands, 2 * num_total, 1), dtype=float)
-    image_names_with_id = [(i, name) for i, name in enumerate(all_image_names)]
-    for b in range(num_bands):
-        if debug_logs:
-            print(f"\nProcessing band {b}:")
-
-        A, y, tot_overlap = [], [], 0
-        for i, name_i in image_names_with_id:
-            for j, name_j in image_names_with_id[i + 1 :]:
-                stat = all_overlap_stats.get(name_i, {}).get(name_j)
-                if stat is None:
-                    continue
-
-                # This condition ensures that only overlaps involving at least one included image contribute constraints, allowing external images to be calibrated against the model without influencing it.
-                if name_i not in included_names and name_j not in included_names:
-                    continue
-
-                s = stat[b]["size"]
-                m1, v1 = stat[b]["mean"], stat[b]["std"]
-                m2, v2 = (
-                    all_overlap_stats[name_j][name_i][b]["mean"],
-                    all_overlap_stats[name_j][name_i][b]["std"],
-                )
-
-                weight = s if apply_size_weighting else 1.0
-
-                row_m = [0] * (2 * num_total)
-                row_s = [0] * (2 * num_total)
-                row_m[2 * i : 2 * i + 2] = [m1, 1]
-                row_m[2 * j : 2 * j + 2] = [-m2, -1]
-                row_s[2 * i], row_s[2 * j] = v1, -v2
-
-                A.extend(
-                    [
-                        [v * weight * custom_mean_factor for v in row_m],
-                        [v * weight * custom_std_factor for v in row_s],
-                    ]
-                )
-                y.extend([0, 0])
-                tot_overlap += weight
-
-        pjj = 1.0 if tot_overlap == 0 else tot_overlap / (2.0 * num_total)
-
-        for name in included_names:
-            mj = all_whole_stats[name][b]["mean"]
-            vj = all_whole_stats[name][b]["std"]
-            j_idx = all_image_names.index(name)
-            row_m = [0] * (2 * num_total)
-            row_s = [0] * (2 * num_total)
-            row_m[2 * j_idx : 2 * j_idx + 2] = [mj * pjj, 1 * pjj]
-            row_s[2 * j_idx] = vj * pjj
-            A.extend([row_m, row_s])
-            y.extend([mj * pjj, vj * pjj])
-
-        for name in input_image_names:
-            if name in included_names:
+    num_bands, num_total, all_image_names, included_names, input_image_names,
+    all_overlap_stats, all_whole_stats, custom_mean_factor, custom_std_factor,
+    overlapping_pairs, debug_logs, apply_size_weighting=False,
+):
+    """Fit positive gains with mean gain one and mean offset zero per component."""
+    params = np.tile([1., 0.], (num_bands, num_total))[:, :, None]
+    included = set(included_names)
+    indices = {name: i for i, name in enumerate(all_image_names)}
+    for band in range(num_bands):
+        graph = DisjointSet()
+        valid_edges = []
+        for a, b in overlapping_pairs:
+            if a not in included and b not in included:
                 continue
-            row = [0] * (2 * num_total)
-            A.append(row.copy())
-            y.append(0)
-            A.append(row.copy())
-            y.append(0)
-
-        A_arr = np.asarray(A)
-        y_arr = np.asarray(y)
-        res = least_squares(lambda p: A_arr @ p - y_arr, [1, 0] * num_total)
-        all_params[b, :, 0] = res.x
-
-        if debug_logs:
-            _print_constraint_system(
-                constraint_matrix=A_arr,
-                adjustment_params=res.x,
-                observed_values_vector=y_arr,
-                overlap_pairs=overlapping_pairs,
-                image_names_with_id=image_names_with_id,
-            )
-    return all_params
+            left = all_overlap_stats.get(a, {}).get(b, {}).get(band)
+            right = all_overlap_stats.get(b, {}).get(a, {}).get(band)
+            if left and right and min(left["size"], right["size"]) > 0:
+                graph.add(a)
+                graph.add(b)
+                graph.merge(a, b)
+                valid_edges.append((a, b, left, right))
+        groups = {}
+        for edge in valid_edges:
+            groups.setdefault(graph[edge[0]], []).append(edge)
+        for representative, edges in groups.items():
+            names = sorted(graph.subset(representative), key=indices.__getitem__)
+            local = {name: 2 * i for i, name in enumerate(names)}
+            matrix = np.zeros((2 * len(edges), 2 * len(names)))
+            pairs = []
+            for idx, (a, b, left, right) in enumerate(edges):
+                i, j = local[a], local[b]
+                mean_row, spread_row = matrix[2 * idx:2 * idx + 2]
+                mean_row[i:i+2] = left["mean"], 1.
+                mean_row[j:j+2] = -right["mean"], -1.
+                spread_row[i], spread_row[j] = left["std"], -right["std"]
+                weight = left["size"] if apply_size_weighting else 1.
+                mean_row *= weight * custom_mean_factor
+                spread_row *= weight * custom_std_factor
+                pairs.append((a, b))
+            result = _fit_component(matrix, [name in included for name in names])
+            for name, (gain, offset) in zip(names, result.reshape(-1, 2)):
+                i = 2 * indices[name]
+                params[band, i:i+2, 0] = gain, offset
+            if debug_logs:
+                print(f"Band {band + 1}: mean gain 1, mean offset 0 over included scenes.")
+                _print_constraint_system(matrix, result, np.zeros(len(matrix)), pairs, list(enumerate(names)))
+    return params
 
 
 def _finalize_pif_whole_stats(all_whole_stats: dict) -> dict:
@@ -189,87 +156,16 @@ def _solve_pif_global_model(
     overlapping_pairs: tuple[tuple[str, str], ...],
     debug_logs: bool,
 ) -> np.ndarray:
-    all_whole_stats = _finalize_pif_whole_stats(all_whole_stats)
-    num_total = len(all_image_names)
-    all_params = np.zeros((num_bands, 2 * num_total, 1), dtype=float)
-    image_names_with_id = list(enumerate(all_image_names))
-
-    valid_pairs = []
-    for name_i, name_j in overlapping_pairs:
-        stats = all_overlap_stats.get(name_i, {}).get(name_j)
-        if stats and any(band_stats["size"] > 0 for band_stats in stats.values()):
-            valid_pairs.append((name_i, name_j))
-
-    if not valid_pairs:
+    if not any(
+        band["size"] > 0 for a, b in overlapping_pairs
+        for band in all_overlap_stats.get(a, {}).get(b, {}).values()
+    ):
         raise ValueError("No valid flood_from_match_points PIF overlap pairs were found.")
-
-    for band_index in range(num_bands):
-        if debug_logs:
-            print(f"\nProcessing flood_from_match_points PIF band {band_index}:")
-
-        A, y, total_overlap = [], [], 0.0
-        for i, name_i in image_names_with_id:
-            for j, name_j in image_names_with_id[i + 1 :]:
-                if (name_i, name_j) not in valid_pairs and (name_j, name_i) not in valid_pairs:
-                    continue
-                if name_i not in included_names and name_j not in included_names:
-                    continue
-
-                stat_i = all_overlap_stats.get(name_i, {}).get(name_j, {}).get(band_index)
-                stat_j = all_overlap_stats.get(name_j, {}).get(name_i, {}).get(band_index)
-                if not stat_i or not stat_j or stat_i["size"] <= 0:
-                    continue
-
-                row_m = [0] * (2 * num_total)
-                row_s = [0] * (2 * num_total)
-                row_m[2 * i : 2 * i + 2] = [stat_i["mean"], 1]
-                row_m[2 * j : 2 * j + 2] = [-stat_j["mean"], -1]
-                row_s[2 * i], row_s[2 * j] = stat_i["std"], -stat_j["std"]
-                A.extend(
-                    [
-                        [v * custom_mean_factor for v in row_m],
-                        [v * custom_std_factor for v in row_s],
-                    ]
-                )
-                y.extend([0, 0])
-                total_overlap += 1.0
-
-        anchor_weight = 1.0 if total_overlap == 0 else total_overlap / (2.0 * num_total)
-        for name in included_names:
-            if name not in all_whole_stats or band_index not in all_whole_stats[name]:
-                continue
-            image_index = all_image_names.index(name)
-            mean = all_whole_stats[name][band_index]["mean"]
-            std = all_whole_stats[name][band_index]["std"]
-            row_m = [0] * (2 * num_total)
-            row_s = [0] * (2 * num_total)
-            row_m[2 * image_index : 2 * image_index + 2] = [
-                mean * anchor_weight,
-                anchor_weight,
-            ]
-            row_s[2 * image_index] = std * anchor_weight
-            A.extend([row_m, row_s])
-            y.extend([mean * anchor_weight, std * anchor_weight])
-
-        if not A:
-            raise ValueError(
-                f"No flood_from_match_points PIF constraints found for band {band_index + 1}."
-            )
-
-        A_arr = np.asarray(A)
-        y_arr = np.asarray(y)
-        all_params[band_index, :, 0] = np.linalg.lstsq(A_arr, y_arr, rcond=None)[0]
-
-        if debug_logs:
-            _print_constraint_system(
-                constraint_matrix=A_arr,
-                adjustment_params=all_params[band_index, :, 0],
-                observed_values_vector=y_arr,
-                overlap_pairs=tuple(valid_pairs),
-                image_names_with_id=image_names_with_id,
-            )
-
-    return all_params
+    return _solve_global_model(
+        num_bands, len(all_image_names), all_image_names, included_names, all_image_names,
+        all_overlap_stats, all_whole_stats, custom_mean_factor, custom_std_factor,
+        overlapping_pairs, debug_logs,
+    )
 
 
 def _apply_adjustments_process_image(
@@ -632,10 +528,6 @@ def _print_constraint_system(
     for i, j in overlap_pairs:
         row_labels.append(f"Overlap({name_to_id[i]}-{name_to_id[j]})MeanDif")
         row_labels.append(f"Overlap({name_to_id[i]}-{name_to_id[j]})StdDif")
-
-    for i, name in image_names_with_id:
-        row_labels.append(f"Image({i})MeanCnsrnt")
-        row_labels.append(f"Image({i})StdCnsrnt")
 
     # Build column labels
     col_labels = []

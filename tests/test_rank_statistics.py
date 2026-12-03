@@ -137,13 +137,14 @@ def test_other_seamline_methods_share_the_placeholder_evaluator(tmp_path, method
         output = weighted_seamline(raw, str(tmp_path / "ranked.gpkg"), rank_function=ANGLE_EXPRESSION)
         score = "weighted_score"
     else:
-        output = markov_triangles(paths, str(tmp_path / "ranked.gpkg"), input_polygons=raw,
-                                  image_rank_function=ANGLE_EXPRESSION, mesh_max_edge_length_curve=[[0, 2]],
-                                  edge_variables_weights_gsds_bands=[])
-        score = "quality_score"
+        output = markov_triangles(paths, str(tmp_path / "ranked.gpkg"), input_footprints=raw,
+                                  triangle_cost="-(" + ANGLE_EXPRESSION + ")", mesh_max_edge_length_by_seam_distance={0: 2},
+                                  edge_cost="0", seam_exploration_fraction=1)
+        score = None
     result = gpd.read_file(output)
     assert list(result.image) == ["b"]
-    assert result[score].iloc[0] == pytest.approx(math.sqrt(1.5))
+    if score is not None:
+        assert result[score].iloc[0] == pytest.approx(math.sqrt(1.5))
     assert result.geometry.iloc[0].area == pytest.approx(16)
 
 
