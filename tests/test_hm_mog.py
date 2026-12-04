@@ -1,9 +1,12 @@
+from hashlib import sha256
+
 import numpy as np
 import pytest
 from osgeo import gdal, osr
 
 from spectralmatch import hm_mog
-from spectralmatch.match.hm_mog import _fit_lookup, _sample_windows
+from spectralmatch.match.hm_mog import _sample_windows
+from spectralmatch.match.hm_mog_integer import _fit_integer_lookup
 from shapely.geometry import box
 
 
@@ -24,16 +27,15 @@ def write_raster(path, data, x=0, nodata=-9999):
 
 def test_outlying_changed_band_downweights_the_whole_pixel():
     rng = np.random.default_rng(8)
-    source = rng.uniform(1, 255, size=(16000, 3))
-    clean = 7 + 1.4 * source + 0.002 * source**2
+    source = rng.integers(1, 255, size=(16000, 3))
+    clean = np.rint(7 + 1.4 * source + 0.002 * source**2)
     target = clean.copy()
     target[:4000, 0] += 90
     target[:4000, 1] += 18
-    curves = _fit_lookup(source, target, 10)
-    for b, (x, y) in enumerate(curves):
+    curves, weights = _fit_integer_lookup(source, target, 50, return_weights=True)
+    assert np.median(weights[:4000]) < np.median(weights[4000:])
+    for _, y in curves:
         assert np.all(np.diff(y) >= 0)
-        error = np.abs(np.interp(source[:, b], x, y) - clean[:, b])
-        assert np.median(error) < 2
 
 
 def test_nominal_billion_pixel_overlap_has_bounded_distributed_reads():
@@ -93,3 +95,79 @@ def test_custom_nodata_constant_band_and_explicit_mask(tmp_path):
         assert a[0, 5, 5] == -9999
         assert np.all(a[1, :, 2:] == 42)
         assert ds.GetRasterBand(1).GetOverviewCount() == 2
+
+
+@pytest.mark.parametrize("seed, factor, expected_lookup, expected_output", [
+    (421, 1, "b33aae92900a632cb307f73dd7af12ba4fdfaa32d67fa026f682ec2019732494",
+     "b5cb6054718bfde6be99a0cad5316ec7107b39a20710660363eac63af6b8cfdd"),
+    (518, 16, "054bd21643b5e002ddd632c00ffc65f473a5600f95571bbc6a7be4d2426cecb4",
+     "02288853ddebdf1e21d2c4947082ceb05b850bb01d35854c57c7e827bcfb1e28"),
+])
+def test_integer_lookup_matches_upstream(tmp_path, seed, factor, expected_lookup, expected_output):
+    # Checksums from the unmodified HM-MoG-RRN kernel at 8f6f58b and its image LUT application.
+    rng = np.random.default_rng(seed)
+    truth = rng.integers(18, 235, (32, 48, 3))
+    source = truth + rng.integers(-1, 2, truth.shape)
+    reference = (np.rint(4 + (truth / 250)**1.32 * 243).astype(int)
+                 + rng.integers(-2, 3, truth.shape))[:, 16:].copy()
+    changed = rng.random(reference.shape[:2]) < .08
+    reference[changed] = np.clip(reference[changed] + 42, 3, 237)
+    source[-1, -1] = reference[-1, -1] = 238
+    source *= factor
+    reference *= factor
+
+    curves = _fit_integer_lookup(source[:, 16:].reshape(-1, 3), reference.reshape(-1, 3), 50)
+    levels = np.arange(source.max() + 1)
+    lookup = np.column_stack([np.interp(levels, x, y) for x, y in curves])
+    np.testing.assert_array_equal(lookup, lookup.astype('<i2'))
+    assert sha256(lookup.astype('<i2').tobytes()).hexdigest() == expected_lookup
+
+    inputs = [write_raster(tmp_path/'reference.tif', reference.transpose(2, 0, 1), x=16),
+              write_raster(tmp_path/'source.tif', source.transpose(2, 0, 1))]
+    outputs = [str(tmp_path/'matched_reference.tif'), str(tmp_path/'matched_source.tif')]
+    hm_mog(inputs, outputs, lookup_mode='integer', max_iterations=50, image_threads=1)
+    with gdal.Open(outputs[1]) as dataset:
+        adjusted = dataset.ReadAsArray().transpose(1, 2, 0)
+    np.testing.assert_array_equal(adjusted, lookup[source, np.arange(3)])
+    assert sha256(adjusted.astype('<i2').tobytes()).hexdigest() == expected_output
+
+
+def test_integer_lookup_handles_large_signed_dn_gaps():
+    levels = np.arange(24) * 10**12
+    source = levels[:, None]
+    target = (levels + levels // 3)[:, None]
+    shift = 12 * 10**12
+    expected, = _fit_integer_lookup(source, target, 10)
+    actual, = _fit_integer_lookup(source - shift, target - shift, 10)
+    np.testing.assert_array_equal(actual, np.array(expected) - shift)
+    assert len(actual[0]) <= 2 * len(levels)
+    assert (np.diff(actual[1]) >= 0).all()
+
+
+def test_joint_lookup_matches_a_six_scene_chain_without_an_anchor(tmp_path):
+    rng = np.random.default_rng(921)
+    ground = rng.integers(40, 500, (2, 32, 224))
+    # The first column is outside both the geographic and radiometric overlap.
+    ground[:, :, 0] = -120
+    shifts = np.arange(6) * 40
+    inputs = [write_raster(tmp_path / f'scene{i}.tif', ground[:, :, i*32:i*32+64] + shift, x=i*32)
+              for i, shift in enumerate(shifts)]
+    outputs = [str(tmp_path / f'joint{i}.tif') for i in range(len(shifts))]
+    options = dict(lookup_mode='integer', target_mode='joint', image_threads=1, output_dtype='int16')
+    hm_mog(inputs, outputs, **options)
+    matched = []
+    for path in outputs:
+        with gdal.Open(path) as dataset:
+            matched.append(dataset.ReadAsArray())
+    for left, right in zip(matched, matched[1:]):
+        assert np.abs(left[:, :, 32:].astype(float) - right[:, :, :32]).mean() < 10
+    # Both ends move towards a shared scale, including the patch outside all overlaps.
+    assert 70 < np.median(matched[0] - ground[:, :, :64]) < 130
+    assert -130 < np.median(matched[-1] - (ground[:, :, -64:] + shifts[-1])) < -70
+    assert matched[0][0, 0, 0] < 20
+    assert matched[0][0, 0, 0] > -100
+
+    hm_mog(inputs[::-1], outputs[::-1], reference_index=6, **options)
+    for path, expected in zip(outputs, matched):
+        with gdal.Open(path) as dataset:
+            np.testing.assert_array_equal(dataset.ReadAsArray(), expected)

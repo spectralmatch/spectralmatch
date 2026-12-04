@@ -171,18 +171,22 @@ def pipeline(
     global_regression_pif_load_ties: str | None = None,
     global_regression_pif_save_inz: str | None = None,
     global_regression_build_overviews: bool = False,
+    spatial_latent_change_target_mode: Literal["fixed_reference", "consensus"] = "consensus",
     spatial_latent_change_reference_index: int = 1,
-    spatial_latent_change_number_of_blocks: str | int | tuple[int, int] = "500crs",
-    spatial_latent_change_max_samples: int = 8192,
+    spatial_latent_change_max_samples: int = 65536,
     spatial_latent_change_min_overlap_area: float = 0.0,
-    spatial_latent_change_max_iterations: int = 10,
-    spatial_latent_change_uniform_share: float = 0.0,
+    spatial_latent_change_max_iterations: int = 50,
+    spatial_latent_change_joint_identity_weight: float = 0.01,
     spatial_latent_change_input_footprints: str | list[str] | None = None,
     spatial_latent_change_vector_mask: Universal.VectorMask = None,
     spatial_latent_change_build_overviews: bool = False,
     hm_mog_reference_index: int = 1,
     hm_mog_max_samples: int = 65536,
+    hm_mog_min_overlap_area: float = 0.0,
     hm_mog_max_iterations: int = 10,
+    hm_mog_lookup_mode: Literal["integer"] = "integer",
+    hm_mog_target_mode: Literal["reference", "joint"] = "reference",
+    hm_mog_joint_identity_weight: float = 0.01,
     hm_mog_vector_mask: Universal.VectorMask = None,
     hm_mog_build_overviews: bool = False,
     local_block_adjustment_vector_mask: Universal.VectorMask = None,
@@ -619,19 +623,23 @@ def pipeline(
             elif step_name in {"hm_mog", "spatial_latent_change"}:
                 if step_name == "spatial_latent_change":
                     matcher = Match.spatial_latent_change
-                    matching = dict(reference_index=spatial_latent_change_reference_index,
-                                    number_of_blocks=spatial_latent_change_number_of_blocks,
+                    matching = dict(target_mode=spatial_latent_change_target_mode,
+                                    reference_index=spatial_latent_change_reference_index,
                                     max_samples=spatial_latent_change_max_samples,
                                     min_overlap_area=spatial_latent_change_min_overlap_area,
                                     max_iterations=spatial_latent_change_max_iterations,
-                                    uniform_share=spatial_latent_change_uniform_share,
+                                    joint_identity_weight=spatial_latent_change_joint_identity_weight,
                                     vector_mask=spatial_latent_change_vector_mask,
                                     input_footprints=spatial_latent_change_input_footprints,
                                     build_overviews=spatial_latent_change_build_overviews)
                 else:
                     matcher = Match.hm_mog
                     matching = dict(reference_index=hm_mog_reference_index, max_samples=hm_mog_max_samples,
-                                    max_iterations=hm_mog_max_iterations, vector_mask=hm_mog_vector_mask,
+                                    min_overlap_area=hm_mog_min_overlap_area,
+                                    max_iterations=hm_mog_max_iterations, lookup_mode=hm_mog_lookup_mode,
+                                    target_mode=hm_mog_target_mode,
+                                    joint_identity_weight=hm_mog_joint_identity_weight,
+                                    vector_mask=hm_mog_vector_mask,
                                     build_overviews=hm_mog_build_overviews)
                 output_images = (
                     shared_output_image_path

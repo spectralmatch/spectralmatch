@@ -7,13 +7,11 @@ from typing import Literal
 from xml.etree import ElementTree as ET
 
 import numpy as np
-from osgeo import gdal
-from scipy.special import expit
+from osgeo import gdal, gdal_array
 from shapely import STRtree, box, from_wkb, intersects_xy
 
 from ..footprint_reads import load_footprints
 from ..handlers import _resolve_reusable_output_paths
-from ..pif.window_statistics import read_bands
 from ..joint_coregistration.joint_coregistration import _output_creation_options
 from ..types_and_validation import Universal
 from ..utils import (_get_gdal_bounds, _resolve_cutline_options, _resolve_window_size,
@@ -23,74 +21,11 @@ from ..utils_logging import _print_step_start, _report_image_result
 from ..utils_multiprocessing import _run_image_tasks, uses_executor
 from ..utils_output import current_output_context, uses_writing_postfix, writing_outputs
 from ..utils_progress import reports_progress, gdal_progress
+from .hm_mog_integer import _fit_integer_lookup
+from .spatial_latent_consensus import _weighted_quantiles, joint_curves
 
 
-def _quantize(values):
-    lo, hi = values.min(axis=0), values.max(axis=0)
-    scale = np.where(hi > lo, hi - lo, 1.0)
-    codes = np.rint((values - lo) * (255 / scale)).clip(0, 255).astype(np.uint8)
-    return codes, lo, hi
-
-
-def _weighted_lookup(x, y, weights):
-    """Nearest weighted CDF at occupied intensity levels (paper equation 65)."""
-    tables = []
-    for xb, yb in zip(x.T, y.T):
-        source_counts = np.bincount(xb, weights=weights, minlength=256)
-        target_counts = np.bincount(yb, weights=weights, minlength=256)
-        src = np.flatnonzero(source_counts)
-        dst = np.flatnonzero(target_counts)
-        p = np.cumsum(source_counts[src]) / source_counts.sum()
-        q = np.cumsum(target_counts[dst]) / target_counts.sum()
-        if len(src) == 1:
-            p[:] = 0.5  # A constant source band identifies only one target level.
-        right = np.searchsorted(q, p).clip(0, len(q)-1)
-        left = np.maximum(0, right-1)
-        nearest = np.where(abs(p-q[left]) <= abs(p-q[right]), left, right)
-        tables.append(np.interp(np.arange(256), src, dst[nearest]))
-    return np.asarray(tables)
-
-
-def _fit_lookup(source, target, iterations, uniform_share=0.0):
-    x, xmin, xmax = _quantize(source)
-    y, ymin, ymax = _quantize(target)
-    bands = np.arange(x.shape[1])
-    weights = np.ones(len(x))
-    table = _weighted_lookup(x, y, weights)
-    squared = (y - table[bands, x]) ** 2
-    # Quantization sets the noise floor in the common 8-bit fitting domain.
-    variance = np.maximum(np.quantile(squared, [0.3, 0.9], axis=0), 0.25)
-    prior = np.array([0.75, 0.25])
-    previous = -np.inf
-    for _ in range(iterations):
-        squared = (y - table[bands, x]) ** 2
-        logp = np.log(prior) - 0.5 * (np.log(variance).sum(axis=1) +
-                                      squared @ (1.0 / variance).T)
-        likelihood = np.logaddexp(logp[:, 0], logp[:, 1]).mean()
-        if abs(likelihood - previous) < 1e-5:
-            break
-        previous = likelihood
-        posterior = expit(logp - logp[:, ::-1])
-        mass = posterior.sum(axis=0)
-        if np.min(mass) < 1e-8:
-            break
-        prior = mass / mass.sum()
-        variance = np.maximum(posterior.T @ squared / mass[:, None], 0.25)
-        narrow = np.argmin(np.log(variance).sum(axis=1))
-        # The band's inverse variance cancels when normalizing its weighted CDF.
-        weights = posterior[:, narrow]
-        table = _weighted_lookup(x, y, weights)
-    if uniform_share:
-        table = _weighted_lookup(x, y, (1 - uniform_share) * weights / weights.mean() + uniform_share)
-    curves = []
-    for b in bands:
-        knots = np.linspace(xmin[b], xmax[b], 256)
-        values = ymin[b] + table[b] * ((ymax[b] - ymin[b]) / 255)
-        curves.append((knots, values) if xmax[b] > xmin[b] else (knots[:1], values[:1]))
-    return curves
-
-
-def _overlap_tree(geometries, reference):
+def _overlap_tree(geometries, reference, min_overlap_area=0.0):
     """Largest-overlap-first spanning forest. Parents precede children."""
     tree = STRtree(geometries)
     visited = set()
@@ -109,7 +44,7 @@ def _overlap_tree(geometries, reference):
             for other in tree.query(geometries[child], predicate='intersects'):
                 if other not in visited:
                     area = geometries[child].intersection(geometries[other]).area
-                    if area > 0:
+                    if area > 0 and area >= min_overlap_area:
                         heapq.heappush(candidates, (-area, child, int(other)))
     return edges
 
@@ -162,7 +97,9 @@ def _sampling_view(path, bounds, projection, width, height, calculation_dtype, v
 
 
 def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
-              calculation_dtype, vector_mask, nodata):
+              calculation_dtype, vector_mask, nodata, lookup_mode, target_mode):
+    if lookup_mode != 'integer':
+        raise ValueError('HM-MoG supports lookup_mode="integer"')
     polygon = from_wkb(geometry_wkb)
     left, bottom, right, top = polygon.bounds
     with gdal.Open(reference) as ref:
@@ -171,7 +108,9 @@ def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
         projection = ref.GetProjection()
     dx, dy = math.hypot(gt[1], gt[4]), math.hypot(gt[2], gt[5])
     width, height = max(1, round((right-left)/dx)), max(1, round((top-bottom)/dy))
-    views = [_sampling_view(path, polygon.bounds, projection, width, height, calculation_dtype, vector_mask)
+    block_size = 64 if target_mode == 'joint' else None
+    views = [_sampling_view(path, polygon.bounds, projection, width, height, calculation_dtype,
+                            vector_mask, block_size=block_size)
              for path in (subject, reference)]
     transform = views[0][0].GetGeoTransform()
     band_numbers = list(range(1, bands+1))
@@ -183,10 +122,7 @@ def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
         valid = intersects_xy(polygon, xs[None, :], ys[:, None])
         arrays = []
         for data, exclusion in views:
-            if calculation_dtype == 'float32':
-                a = read_bands(data, band_numbers, win)
-            else:
-                a = data.ReadAsArray(*win, band_list=band_numbers).reshape(bands, h, w)
+            a = data.ReadAsArray(*win, band_list=band_numbers).reshape(bands, h, w)
             valid &= np.all(np.isfinite(a) & (a != nodata), axis=0)
             if exclusion is not None:
                 valid &= exclusion.GetRasterBand(exclusion.RasterCount).ReadAsArray(*win) == 0
@@ -195,15 +131,46 @@ def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
             for parts, a in zip(chunks, arrays):
                 parts.append(a[:, valid].T)
     if not chunks[0] or sum(len(a) for a in chunks[0]) < 2:
+        if target_mode == 'joint':
+            return None
         raise ValueError(f'Insufficient valid overlap samples for {subject} and {reference}. '
                          'Check the masks and footprints, or increase max_samples.')
     source, target = (np.concatenate(parts).astype(np.float64, copy=False) for parts in chunks)
     _report_image_result('Paired samples', len(source))
-    return _fit_lookup(source, target, iterations)
+    if target_mode == 'joint':
+        _, forward = _fit_integer_lookup(source, target, iterations, return_weights=True)
+        _, reverse = _fit_integer_lookup(target, source, iterations, return_weights=True)
+        stable = np.sqrt(forward * reverse)
+        support = stable.sum()
+        if support < 2:
+            return None
+        ranks = np.linspace(.01, .99, 65)
+        return support, np.stack([_weighted_quantiles(pixels, stable, ranks)
+                                  for pixels in (source, target)])
+    return _fit_integer_lookup(source, target, iterations)
+
+
+def _extend_offsets(knots, values, band):
+    """Continue each tail with a constant adjustment across the stored DN range."""
+    dtype = np.dtype(gdal_array.GDALTypeCodeToNumericTypeCode(band.DataType))
+    limit = 2**52
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        low, high = max(info.min, -limit), min(info.max, limit)
+    else:
+        low, high = -limit, limit
+    x, y = knots, values
+    if low < knots[0]:
+        x = np.r_[low, x]
+        y = np.r_[low + (values[0] - knots[0]), y]
+    if high > knots[-1]:
+        x = np.r_[x, high]
+        y = np.r_[y, high + (values[-1] - knots[-1])]
+    return x, y
 
 
 def _write_image(path, output, curves, dtype, nodata, window_size, save_as_cog,
-                 scales, tile_thread_on, tile_thread_workers, debug_logs):
+                 scales, tile_thread_on, tile_thread_workers, debug_logs, extend_offsets=False):
     """GDAL's ComplexSource applies piecewise-linear LUTs during tiled translation."""
     size = _resolve_window_size(window_size, path, debug_logs) or 256
     size = max(16, math.ceil(size/16)*16)
@@ -243,6 +210,8 @@ def _write_image(path, output, curves, dtype, nodata, window_size, save_as_cog,
                 ET.SubElement(source, 'UseMaskBand').text = 'true'
                 if curves is not None:
                     knots, values = curves[i]
+                    if extend_offsets:
+                        knots, values = _extend_offsets(knots, values, original)
                     ET.SubElement(source, 'LUT').text = ','.join(
                         f'{x}:{y}' for x, y in zip(knots, values))
         vrt = str(Path(tmp)/'transfer.vrt')
@@ -320,7 +289,11 @@ def hm_mog(
     *,
     reference_index: int = 1,
     max_samples: int = 65536,
+    min_overlap_area: float = 0.0,
     max_iterations: int = 10,
+    lookup_mode: Literal['integer'] = 'integer',
+    target_mode: Literal['reference', 'joint'] = 'reference',
+    joint_identity_weight: float = 0.01,
     calculation_dtype: Universal.CalculationDtype = 'float32',
     output_dtype: Universal.CustomOutputDtype = None,
     vector_mask: Universal.VectorMask = None,
@@ -344,25 +317,42 @@ def hm_mog(
 ) -> list[str]:
     """Match registered overlapping scenes with the HM-RRN-MoG model (arXiv:2111.12406).
 
-    reference_index selects the anchor by one-based input order. For mosaics, fit
-    independent pairs along a largest-overlap spanning tree and compose their
-    band transfers toward the anchor. Disconnected components use their first
-    input as a separate anchor. An anchor retains its original radiometry.
+    Reference mode builds a largest-overlap spanning tree rooted at the one-based
+    reference_index and composes its transfers toward that image. Joint mode
+    uses integer-DN latent-change weights on every overlapping pair. It fits one
+    whole-image curve per scene and band, weighting proximity to each scene's
+    original radiometry with joint_identity_weight. Each connected component
+    finds its own common scale. Scenes without usable overlaps pass through.
 
+    min_overlap_area sets the pairwise cutoff in squared CRS units.
     max_samples bounds candidate pixel pairs per overlap. Small overlaps use
     every pixel; larger overlaps use distributed native-resolution windows.
     Only jointly valid pixels in every band enter the two-component diagonal
-    Gaussian fit. Fit statistics use double precision after reading in
-    calculation_dtype. max_iterations limits the weighted histogram updates.
-    Between 256 intensity knots GDAL interpolates linearly. Values beyond the
-    sampled subject range map to the nearest fitted endpoint.
+    Gaussian fit. max_iterations limits the weighted histogram updates.
+    Fitting uses the upstream HM-MoG integer-DN model in double precision and
+    stops after the first likelihood decrease, subject to max_iterations.
+    Input samples must have integer values.
+    Reference lookups clamp outside their fitted range. Joint lookups apply the
+    nearest fitted adjustment to out-of-range intensities, preserving their contrast.
 
     The shared input/output, masking, compression, reuse, overviews, progress
     and execution parameters follow the other Match functions. Input rasters
     must use the same CRS and corresponding spectral bands, in the same order.
     """
+    if lookup_mode != 'integer':
+        raise ValueError('HM-MoG supports lookup_mode="integer"')
+    if target_mode not in ('reference', 'joint'):
+        raise ValueError('target_mode must be reference or joint')
+    if (isinstance(min_overlap_area, bool) or not isinstance(min_overlap_area, (int, float))
+            or not math.isfinite(min_overlap_area) or min_overlap_area < 0):
+        raise ValueError('min_overlap_area must be a finite nonnegative area in squared CRS units')
+    if target_mode == 'joint':
+        if (isinstance(joint_identity_weight, bool) or not isinstance(joint_identity_weight, (int, float))
+                or not math.isfinite(joint_identity_weight) or joint_identity_weight <= 0):
+            raise ValueError('joint_identity_weight must be a finite positive number')
+    anchor = reference_index if target_mode == 'reference' else 1
     setup, paths, outputs, pending = _setup_histogram_match(
-        'hm_mog', '$_HM_MoG.tif', input_images, output_images, reference_index, max_samples,
+        'hm_mog', '$_HM_MoG.tif', input_images, output_images, anchor, max_samples,
         max_iterations, calculation_dtype, output_dtype, vector_mask, debug_logs, custom_nodata_value,
         cache, image_threads, io_threads, tile_threads, window_size, save_as_cog,
         concurrent_processing_backend, dask_scheduler, window_scales, resume_from_outputs)
@@ -373,30 +363,46 @@ def hm_mog(
     for i, p in enumerate(paths):
         if p in footprints:
             shapes[i] = shapes[i].intersection(from_wkb(footprints[p]))
-    needed = set(pending)
-    edges = []
-    for parent, child in reversed(_overlap_tree(shapes, reference_index-1)):
-        if child in needed:
-            edges.append((parent, child))
-            needed.add(parent)
-    edges.reverse()
+    if target_mode == 'joint':
+        # Sort by path to keep sampling on the same grid when callers reorder inputs.
+        candidates = STRtree(shapes).query(shapes, predicate='intersects').T
+        edges = sorted(((i, j) for i, j in candidates if paths[i] < paths[j]),
+                       key=lambda edge: (paths[edge[0]], paths[edge[1]]))
+        edges = [(i, j, shapes[i].intersection(shapes[j])) for i, j in edges]
+        edges = [(i, j, region) for i, j, region in edges if region.area > 0 and region.area >= min_overlap_area]
+    else:
+        needed = set(pending)
+        edges = []
+        for parent, child in reversed(_overlap_tree(shapes, anchor-1, min_overlap_area)):
+            if child in needed:
+                edges.append((parent, child, shapes[child].intersection(shapes[parent])))
+                needed.add(parent)
+        edges.reverse()
     pool = dict(parallel=setup['image_threads_on'], workers=setup['image_thread_workers'],
                 backend='process', concurrent_processing_backend=concurrent_processing_backend,
                 dask_scheduler=dask_scheduler)
     _print_step_start('hm_mog fit overlaps')
-    pair_args = [(paths[c], paths[p], shapes[c].intersection(shapes[p]).wkb, max_samples,
-                  max_iterations, calculation_dtype, vector_mask, setup['nodata_val']) for p, c in edges]
+    # Float64 preserves integer DNs during GDAL reads, including values above 2**24.
+    pair_args = [(paths[c], paths[p], region.wkb, max_samples, max_iterations, 'float64', vector_mask,
+                  setup['nodata_val'], lookup_mode, target_mode) for p, c, region in edges]
     models = _run_image_tasks(_fit_pair, pair_args, input_paths=[(a[0], a[1]) for a in pair_args],
                               output_paths=[None]*len(edges), **pool) if edges else []
-    transfers = {}
-    for (parent, child), curves in zip(edges, models):
-        if parent in transfers:
-            curves = [(x, np.interp(y, px, py)) for (x, y), (px, py) in zip(curves, transfers[parent])]
-        transfers[child] = curves
+    if target_mode == 'joint':
+        pairs = [(child, parent, *model)
+                 for (parent, child, _), model in zip(edges, models) if model is not None]
+        _report_image_result('Joint overlaps', len(pairs))
+        transfers = joint_curves(pairs, joint_identity_weight)
+    else:
+        transfers = {}
+        for (parent, child, _), curves in zip(edges, models):
+            if parent in transfers:
+                curves = [(x, np.interp(y, px, py)) for (x, y), (px, py) in zip(curves, transfers[parent])]
+            transfers[child] = curves
     _print_step_start('hm_mog apply transfers')
     jobs = [(paths[i], outputs[i], transfers.get(i), setup['output_dtype'], setup['nodata_val'],
              window_size, save_as_cog, window_scales if build_overviews else None,
-             setup['tile_thread_on'], setup['tile_thread_workers'], debug_logs) for i in pending]
+             setup['tile_thread_on'], setup['tile_thread_workers'], debug_logs, target_mode == 'joint')
+            for i in pending]
     _run_image_tasks(_write_image, jobs, input_paths=[j[0] for j in jobs],
                      output_paths=[j[1] for j in jobs], **pool)
     return outputs
