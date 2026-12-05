@@ -1,4 +1,4 @@
-"""Whole-scene radiometric normalization using latent-change overlap weights."""
+"""Radiometric normalization using latent-change overlap weights."""
 
 from typing import Literal
 
@@ -19,6 +19,8 @@ def spatial_latent_change(
     min_overlap_area: float = 0.0,
     max_iterations: int = 50,
     joint_identity_weight: float = 0.01,
+    spatial_block_size: float | None = None,
+    analysis_resolution: float | None = None,
     calculation_dtype: Universal.CalculationDtype = 'float32',
     output_dtype: Universal.CustomOutputDtype = None,
     vector_mask: Universal.VectorMask = None,
@@ -40,7 +42,7 @@ def spatial_latent_change(
     validity_writing_postfix: str | None = None,
     compression: bool = True,
 ) -> list[str]:
-    """Apply an integer-DN lookup per scene and band using HM-MoG overlap fits.
+    """Adjust scene radiometry using integer HM-MoG overlap fits.
 
     fixed_reference matches toward the one-based reference_index via the
     largest-overlap spanning tree. Values outside a lookup use its endpoint.
@@ -49,6 +51,14 @@ def spatial_latent_change(
     Stable sample support weights each overlap and joint_identity_weight keeps the
     scale near the original scenes. Outside the supported DN range, it applies
     the nearest fitted adjustment to preserve contrast.
+
+    For consensus, spatial_block_size is an optional projected CRS distance
+    between local lookup centers. The algorithm reuses the same stable overlap
+    weights, bilinearly interpolates neighboring adjustments, and falls back to
+    the global curves where local evidence is weak.
+    analysis_resolution optionally averages native pixels to an aligned grid
+    in projected CRS units for fitting. The correction is applied at native
+    resolution. Both options require consensus mode.
 
     min_overlap_area is in squared CRS units. max_samples and max_iterations bound
     sampling and mixture updates per pair.
@@ -66,7 +76,8 @@ def spatial_latent_change(
         input_images, output_images,
         reference_index=reference_index, max_samples=max_samples, min_overlap_area=min_overlap_area,
         max_iterations=max_iterations, target_mode=modes[target_mode],
-        joint_identity_weight=joint_identity_weight,
+        joint_identity_weight=joint_identity_weight, spatial_block_size=spatial_block_size,
+        analysis_resolution=analysis_resolution,
         calculation_dtype=calculation_dtype, output_dtype=output_dtype, vector_mask=vector_mask,
         input_footprints=input_footprints, debug_logs=debug_logs, custom_nodata_value=custom_nodata_value,
         cache=cache, image_threads=image_threads, io_threads=io_threads, tile_threads=tile_threads,

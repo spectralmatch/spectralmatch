@@ -7,12 +7,12 @@ from osgeo import gdal, osr
 from spectralmatch import hm_mog, spatial_latent_change
 
 
-def _write(path, values, east):
+def _write(path, values, east, pixel_size=1):
     bands, height, width = values.shape
     srs = osr.SpatialReference()
     srs.ImportFromEPSG(32604)
     with gdal.GetDriverByName("GTiff").Create(str(path), width, height, bands, gdal.GDT_Int16) as dataset:
-        dataset.SetGeoTransform((east, 1, 0, height, 0, -1))
+        dataset.SetGeoTransform((east, pixel_size, 0, height * pixel_size, 0, -pixel_size))
         dataset.SetProjection(srs.ExportToWkt())
         for index, band_values in enumerate(values, 1):
             band = dataset.GetRasterBand(index)
@@ -78,3 +78,30 @@ def test_spatial_latent_change_min_overlap_area(tmp_path, minimum, connected):
             assert not np.array_equal(_read(source), _read(output))
         else:
             np.testing.assert_array_equal(_read(source), _read(output))
+
+
+def test_coarse_spatial_change_applies_on_native_grid(tmp_path):
+    rng = np.random.default_rng(26)
+    ground = rng.integers(100, 800, (1, 200, 1000), dtype=np.int16)
+    offset = np.linspace(0, 160, ground.shape[-1], dtype=np.int16)
+    brighter = ground + offset
+    brighter[:, :8, :20] = -9999
+    sources = [
+        _write(tmp_path / "west.tif", ground, 0, pixel_size=5),
+        _write(tmp_path / "east.tif", brighter, 0, pixel_size=5),
+    ]
+    whole = [str(tmp_path / f"whole{index}.tif") for index in range(2)]
+    spatial = [str(tmp_path / f"spatial{index}.tif") for index in range(2)]
+
+    spatial_latent_change(sources, whole, analysis_resolution=10, image_threads=1)
+    spatial_latent_change(sources, spatial, analysis_resolution=10,
+                          spatial_block_size=1800, image_threads=1)
+
+    for source, global_output, local_output in zip(sources, whole, spatial):
+        with gdal.Open(source) as native, gdal.Open(local_output) as matched:
+            assert matched.GetGeoTransform() == native.GetGeoTransform()
+            assert matched.GetRasterBand(1).DataType == native.GetRasterBand(1).DataType
+            values = matched.ReadAsArray()
+            np.testing.assert_array_equal(values == -9999, native.ReadAsArray() == -9999)
+        assert np.any(values != _read(global_output))
+    assert not list(tmp_path.glob(".hm-mog-analysis-*"))

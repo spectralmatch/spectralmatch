@@ -1,4 +1,5 @@
 """Histogram matching with latent Gaussian change noise (Liu et al., Algorithm 3)."""
+from contextlib import ExitStack
 import heapq
 import math
 from pathlib import Path
@@ -22,6 +23,7 @@ from ..utils_multiprocessing import _run_image_tasks, uses_executor
 from ..utils_output import current_output_context, uses_writing_postfix, writing_outputs
 from ..utils_progress import reports_progress, gdal_progress
 from .hm_mog_integer import _fit_integer_lookup
+from .spatial_latent_blocks import OverlapSamples, fit_spatial_blocks, write_spatial_image
 from .spatial_latent_consensus import _weighted_quantiles, joint_curves
 
 
@@ -97,7 +99,8 @@ def _sampling_view(path, bounds, projection, width, height, calculation_dtype, v
 
 
 def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
-              calculation_dtype, vector_mask, nodata, lookup_mode, target_mode):
+              calculation_dtype, vector_mask, nodata, lookup_mode, target_mode,
+              keep_coordinates=False):
     if lookup_mode != 'integer':
         raise ValueError('HM-MoG supports lookup_mode="integer"')
     polygon = from_wkb(geometry_wkb)
@@ -115,6 +118,7 @@ def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
     transform = views[0][0].GetGeoTransform()
     band_numbers = list(range(1, bands+1))
     chunks = [[], []]
+    coordinates = []
     for win in _sample_windows(width, height, max_samples, polygon, transform):
         x, y, w, h = win
         xs = transform[0] + (x + np.arange(w) + 0.5) * transform[1]
@@ -128,6 +132,9 @@ def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
                 valid &= exclusion.GetRasterBand(exclusion.RasterCount).ReadAsArray(*win) == 0
             arrays.append(a)
         if valid.any():
+            if keep_coordinates:
+                rows, columns = np.nonzero(valid)
+                coordinates.append(np.column_stack((xs[columns], ys[rows])))
             for parts, a in zip(chunks, arrays):
                 parts.append(a[:, valid].T)
     if not chunks[0] or sum(len(a) for a in chunks[0]) < 2:
@@ -145,9 +152,31 @@ def _fit_pair(subject, reference, geometry_wkb, max_samples, iterations,
         if support < 2:
             return None
         ranks = np.linspace(.01, .99, 65)
-        return support, np.stack([_weighted_quantiles(pixels, stable, ranks)
-                                  for pixels in (source, target)])
+        quantiles = np.stack([_weighted_quantiles(pixels, stable, ranks)
+                              for pixels in (source, target)])
+        if keep_coordinates:
+            samples = OverlapSamples(np.concatenate(coordinates), (source, target), stable)
+            return support, quantiles, samples
+        return support, quantiles
     return _fit_integer_lookup(source, target, iterations)
+
+
+def _prepare_analysis_raster(path, output, resolution, nodata, tile_thread_workers):
+    """Average native pixels onto an aligned grid and keep integer DNs for HM-MoG."""
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
+    with gdal.Open(path) as source:
+        dtype = source.GetRasterBand(1).DataType
+        if not np.issubdtype(gdal_array.GDALTypeCodeToNumericTypeCode(dtype), np.integer):
+            raise ValueError('analysis_resolution requires integer input rasters')
+        with gdal.Warp(
+            output, source, format='GTiff', xRes=resolution, yRes=resolution,
+            targetAlignedPixels=True, resampleAlg='average', outputType=dtype,
+            overviewLevel='NONE', srcNodata=nodata, dstNodata=nodata,
+            warpOptions=['UNIFIED_SRC_NODATA=NO', f'NUM_THREADS={tile_thread_workers or 1}'],
+            creationOptions=raster_creation_options(['TILED=YES', 'BIGTIFF=IF_SAFER']),
+            callback=gdal_progress('Averaging pixels for latent-change fitting'),
+        ):
+            pass
 
 
 def _extend_offsets(knots, values, band):
@@ -170,8 +199,14 @@ def _extend_offsets(knots, values, band):
 
 
 def _write_image(path, output, curves, dtype, nodata, window_size, save_as_cog,
-                 scales, tile_thread_on, tile_thread_workers, debug_logs, extend_offsets=False):
-    """GDAL's ComplexSource applies piecewise-linear LUTs during tiled translation."""
+                 scales, tile_thread_on, tile_thread_workers, debug_logs, extend_offsets=False,
+                 spatial=None):
+    """Write a native-grid raster using the fitted radiometric lookups."""
+    if spatial is not None:
+        block_size, blocks = spatial
+        return write_spatial_image(path, output, curves, blocks, block_size, dtype, nodata,
+                                   window_size, save_as_cog, scales, tile_thread_on,
+                                   tile_thread_workers, debug_logs)
     size = _resolve_window_size(window_size, path, debug_logs) or 256
     size = max(16, math.ceil(size/16)*16)
     with tempfile.TemporaryDirectory() as tmp, writing_outputs(output) as (work,):
@@ -294,6 +329,8 @@ def hm_mog(
     lookup_mode: Literal['integer'] = 'integer',
     target_mode: Literal['reference', 'joint'] = 'reference',
     joint_identity_weight: float = 0.01,
+    spatial_block_size: float | None = None,
+    analysis_resolution: float | None = None,
     calculation_dtype: Universal.CalculationDtype = 'float32',
     output_dtype: Universal.CustomOutputDtype = None,
     vector_mask: Universal.VectorMask = None,
@@ -326,7 +363,7 @@ def hm_mog(
 
     min_overlap_area sets the pairwise cutoff in squared CRS units.
     max_samples bounds candidate pixel pairs per overlap. Small overlaps use
-    every pixel; larger overlaps use distributed native-resolution windows.
+    every pixel; larger overlaps use distributed windows.
     Only jointly valid pixels in every band enter the two-component diagonal
     Gaussian fit. max_iterations limits the weighted histogram updates.
     Fitting uses the upstream HM-MoG integer-DN model in double precision and
@@ -334,6 +371,13 @@ def hm_mog(
     Input samples must have integer values.
     Reference lookups clamp outside their fitted range. Joint lookups apply the
     nearest fitted adjustment to out-of-range intensities, preserving their contrast.
+    With spatial_block_size, joint mode reuses the same stable overlap weights
+    near centers spaced by that distance in the projected CRS. It interpolates
+    the local adjustments and falls back to the whole-scene curves where nearby
+    support is weak.
+    analysis_resolution sets the pixel size in projected CRS units for a grid
+    of averaged pixels used for fitting. Outputs keep their native grid. This
+    option requires integer rasters, with averages quantized to the input dtype.
 
     The shared input/output, masking, compression, reuse, overviews, progress
     and execution parameters follow the other Match functions. Input rasters
@@ -350,6 +394,15 @@ def hm_mog(
         if (isinstance(joint_identity_weight, bool) or not isinstance(joint_identity_weight, (int, float))
                 or not math.isfinite(joint_identity_weight) or joint_identity_weight <= 0):
             raise ValueError('joint_identity_weight must be a finite positive number')
+    for name, distance in [('spatial_block_size', spatial_block_size),
+                           ('analysis_resolution', analysis_resolution)]:
+        if distance is None:
+            continue
+        if (isinstance(distance, bool) or not isinstance(distance, (int, float))
+                or not math.isfinite(distance) or distance <= 0):
+            raise ValueError(f'{name} must be a finite positive distance')
+        if target_mode != 'joint':
+            raise ValueError(f'{name} requires joint consensus matching')
     anchor = reference_index if target_mode == 'reference' else 1
     setup, paths, outputs, pending = _setup_histogram_match(
         'hm_mog', '$_HM_MoG.tif', input_images, output_images, anchor, max_samples,
@@ -358,6 +411,12 @@ def hm_mog(
         concurrent_processing_backend, dask_scheduler, window_scales, resume_from_outputs)
     if not pending:
         return outputs
+    if spatial_block_size is not None or analysis_resolution is not None:
+        for path in paths:
+            with gdal.Open(path) as raster:
+                crs = raster.GetSpatialRef()
+                if crs is None or not crs.IsProjected():
+                    raise ValueError('Spatial or resampled fitting requires a projected raster CRS')
     footprints = load_footprints(input_footprints, paths)
     shapes = [box(*_get_gdal_bounds(p)) for p in paths]
     for i, p in enumerate(paths):
@@ -381,17 +440,52 @@ def hm_mog(
     pool = dict(parallel=setup['image_threads_on'], workers=setup['image_thread_workers'],
                 backend='process', concurrent_processing_backend=concurrent_processing_backend,
                 dask_scheduler=dask_scheduler)
-    _print_step_start('hm_mog fit overlaps')
-    # Float64 preserves integer DNs during GDAL reads, including values above 2**24.
-    pair_args = [(paths[c], paths[p], region.wkb, max_samples, max_iterations, 'float64', vector_mask,
-                  setup['nodata_val'], lookup_mode, target_mode) for p, c, region in edges]
-    models = _run_image_tasks(_fit_pair, pair_args, input_paths=[(a[0], a[1]) for a in pair_args],
-                              output_paths=[None]*len(edges), **pool) if edges else []
+    with ExitStack() as stack:
+        analysis_paths = list(paths)
+        if analysis_resolution is not None and edges:
+            _print_step_start('hm_mog prepare analysis rasters')
+            # Output storage is also visible to distributed workers.
+            output_directory = Path(outputs[0]).resolve().parent
+            output_directory.mkdir(parents=True, exist_ok=True)
+            directory = Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix='.hm-mog-analysis-', dir=output_directory)
+            ))
+            needed = sorted({i for parent, child, _ in edges for i in (parent, child)})
+            for i in needed:
+                analysis_paths[i] = str(directory / str(i) / Path(paths[i]).name)
+            prep_jobs = [(paths[i], analysis_paths[i], analysis_resolution, setup['nodata_val'],
+                          setup['tile_thread_workers'] if setup['tile_thread_on'] else 1)
+                         for i in needed]
+            _run_image_tasks(_prepare_analysis_raster, prep_jobs,
+                             input_paths=[paths[i] for i in needed],
+                             output_paths=[analysis_paths[i] for i in needed], **pool)
+            # GDAL can trim empty margins from the aligned grid.
+            analysis_bounds = {i: box(*_get_gdal_bounds(analysis_paths[i])) for i in needed}
+            edges = [(p, c, region.intersection(analysis_bounds[p]).intersection(analysis_bounds[c]))
+                     for p, c, region in edges]
+            edges = [(p, c, region) for p, c, region in edges
+                     if region.area > 0 and region.area >= min_overlap_area]
+        _print_step_start('hm_mog fit overlaps')
+        # Float64 preserves integer DNs during GDAL reads, including values above 2**24.
+        pair_args = [(analysis_paths[c], analysis_paths[p], region.wkb, max_samples,
+                      max_iterations, 'float64', vector_mask, setup['nodata_val'], lookup_mode,
+                      target_mode, spatial_block_size is not None) for p, c, region in edges]
+        models = _run_image_tasks(_fit_pair, pair_args,
+                                  input_paths=[(paths[c], paths[p]) for p, c, _ in edges],
+                                  output_paths=[None]*len(edges), **pool) if edges else []
+    spatial = {}
     if target_mode == 'joint':
-        pairs = [(child, parent, *model)
-                 for (parent, child, _), model in zip(edges, models) if model is not None]
+        fitted = [(child, parent, model)
+                  for (parent, child, _), model in zip(edges, models) if model is not None]
+        pairs = [(child, parent, *model[:2]) for child, parent, model in fitted]
         _report_image_result('Joint overlaps', len(pairs))
         transfers = joint_curves(pairs, joint_identity_weight)
+        if spatial_block_size is not None:
+            spatial = fit_spatial_blocks(
+                [(child, parent, model[2]) for child, parent, model in fitted],
+                spatial_block_size, max_samples, joint_identity_weight,
+            )
+            _report_image_result('Spatial lookup blocks', sum(map(len, spatial.values())))
     else:
         transfers = {}
         for (parent, child, _), curves in zip(edges, models):
@@ -401,7 +495,8 @@ def hm_mog(
     _print_step_start('hm_mog apply transfers')
     jobs = [(paths[i], outputs[i], transfers.get(i), setup['output_dtype'], setup['nodata_val'],
              window_size, save_as_cog, window_scales if build_overviews else None,
-             setup['tile_thread_on'], setup['tile_thread_workers'], debug_logs, target_mode == 'joint')
+             setup['tile_thread_on'], setup['tile_thread_workers'], debug_logs, target_mode == 'joint',
+             (spatial_block_size, spatial[i]) if i in spatial else None)
             for i in pending]
     _run_image_tasks(_write_image, jobs, input_paths=[j[0] for j in jobs],
                      output_paths=[j[1] for j in jobs], **pool)
