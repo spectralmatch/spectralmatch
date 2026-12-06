@@ -4,7 +4,8 @@ from spectralmatch.utils_multiprocessing import uses_executor
 from ..utils_progress import reports_progress
 import math
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from functools import partial
 from itertools import combinations
 from tempfile import TemporaryDirectory
 from typing import Literal
@@ -27,6 +28,7 @@ from .footprints import (
 )
 
 from ..utils_logging import (
+    _print_line,
     _print_step_start,
     _print_image_start,
     _print_image_completed,
@@ -47,6 +49,24 @@ from .voronoi_center_seamline import (
 from .weighted_seamline import weighted_seamline, _rank_polygons, _parse_rank_expression
 
 gdal.UseExceptions()
+
+
+def _legacy_seam_grid_levels(mapping):
+    """Translate existing coarse-to-fine mesh profiles onto nested grids."""
+    from ._delaunay_mesh import validate_curve
+
+    widest_first = list(reversed(validate_curve(mapping).items()))
+    corridor, edge = widest_first[0]
+    spacing = min(20.0, edge / 10)
+    levels = [dict(mesh_max_edge=edge, corridor_half_width=None, sample_spacing=spacing)]
+    for following_corridor, next_edge in widest_first[1:]:
+        if next_edge < edge:
+            spacing /= max(1, math.ceil(spacing / (next_edge / 10)))
+            levels.append(dict(
+                mesh_max_edge=next_edge, corridor_half_width=corridor, sample_spacing=spacing,
+            ))
+        corridor, edge = following_corridor, next_edge
+    return levels
 
 
 class Seamline:
@@ -512,9 +532,12 @@ class Seamline:
                           '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))'),
         foreground_path: str | None = None,
         foreground_layer: str | None = None,
-        mesh_max_edge_length_by_seam_distance: dict = {0: 200},
+        initial_seam: Literal["coverage_growth"] | None = None,
+        seam_grid_levels: list | None = None,
         seam_exploration_fraction: float = 0.1,
         sampling_batch_memory_mb: float = 256,
+        sampling_workers: int = 1,
+        mesh_max_edge_length_by_seam_distance: dict | list | None = None,
         quadtree_max_images_per_leaf: int = 16,
         quadtree_overlap: float = 0.1,
         quadtree_max_depth: int = 8,
@@ -528,7 +551,7 @@ class Seamline:
         validity_writing_postfix: str | None = None,
         compression: bool = True,
     ) -> str:
-        """Optimize seams on one uniform mesh per quadtree node.
+        """Optimize shared ownership on a sequence of aligned measurement grids.
 
         ``triangle_cost`` is a restricted arithmetic expression evaluated per
         eligible face/image. ``edge_cost`` is evaluated per cut edge/image pair.
@@ -542,22 +565,30 @@ class Seamline:
         Edge fields: ``{stat:edge_length}``. Raster functions:
         ``laplacian_difference(gsds=["native"], bands=[1])``,
         ``laplacian_magnitude(gsds=[100], bands=[1])``, and
-        ``raster_cost("cost.tif", gsds=["native"], bands=[1])``.
-        Multiple GSDs/bands require an average/largest/smallest reducer dictionary.
+        ``raster_cost("cost.tif", gsds=["native"], bands=[1])``. The built-in
+        ``brightness_difference``, ``edge_mismatch``, and ``local_texture`` terms
+        also accept band selections. The texture cost uses the common local
+        gradient strength and selects the nonmetric swap optimizer.
 
-        Initialization grows through valid mesh coverage from locally least-covered
-        regions. Distance ties prefer greater footprint clearance, then the first
-        candidate in comparison order. Contained candidates remain eligible later.
-        No raster samples are needed for initialization.
+        ``initial_seam="coverage_growth"`` supplies an incumbent from the
+        geometric coverage initializer. A numeric first corridor requires this
+        initializer. A null corridor searches the full eligible area.
 
-        mesh_max_edge_length_by_seam_distance: The largest edge length in this
-            mapping sets the uniform mesh size in projected CRS units.
+        seam_grid_levels: Ordered mappings with mesh_max_edge,
+            corridor_half_width, and sample_spacing in projected CRS units.
+            Every spacing must be an integer multiple of the next spacing.
+            Each level can set sampling_method, sample_size (the side length of
+            a square sample), idw_power, and idw_radius (in CRS units).
+            The refinement keeps ownership outside each corridor fixed.
         seam_exploration_fraction: Fraction of remaining candidate edges to sample
             after measuring the initial seams. Zero keeps the initial assignment.
             One measures every candidate edge. Proposed cuts require measured costs.
-        sampling_batch_memory_mb: Positive per-worker temporary sample-buffer target,
-            not a total process limit. Raw samples are released after each batch;
-            reduced pair costs stay in RAM. Long edges span multiple batches.
+        sampling_batch_memory_mb: Positive sampling cache and batch budget.
+        sampling_workers: Dedicated source sampling processes for the root
+            and refinement solves. Independent coarse quadtree nodes use
+            image_threads and sample serially within each worker.
+        mesh_max_edge_length_by_seam_distance: Compatibility input for older
+            configurations. Translated to seam_grid_levels when supplied alone.
         quadtree_max_images_per_leaf: Candidate-count target (default 16).
         quadtree_overlap: Fraction of parent width/height shared by children (0,.5).
         quadtree_max_depth: Maximum subdivision depth (default 8).
@@ -594,10 +625,15 @@ class Seamline:
         if input_footprints is not None:
             SeamlineValidation._validate_weighted_seamline(input_polygons=input_footprints)
         from ._markov_cost import CostExpression
-        from ._delaunay_mesh import validate_curve
+        from ._markov_grid import GridSampler
+        from ._markov_refinement import parse_grid_levels, refine_grid_level
         triangle_expression = CostExpression(triangle_cost, "triangle")
         edge_expression = CostExpression(edge_cost, "edge")
-        mesh_max_edge_length_by_seam_distance = validate_curve(mesh_max_edge_length_by_seam_distance)
+        if mesh_max_edge_length_by_seam_distance is not None:
+            if seam_grid_levels is not None:
+                raise ValueError("Use seam_grid_levels or the legacy mesh mapping, not both.")
+            seam_grid_levels = _legacy_seam_grid_levels(mesh_max_edge_length_by_seam_distance)
+        grid_levels = parse_grid_levels(seam_grid_levels, initial_seam)
         if (isinstance(seam_exploration_fraction, bool)
                 or not isinstance(seam_exploration_fraction, (int, float))
                 or not math.isfinite(seam_exploration_fraction)
@@ -625,6 +661,7 @@ class Seamline:
                     f"{name} must be finite and {'nonnegative' if allow_zero else 'positive'}."
                 )
         for name, value, minimum in [
+            ("sampling_workers", sampling_workers, 1),
             ("quadtree_max_images_per_leaf", quadtree_max_images_per_leaf, 1),
             ("quadtree_max_depth", quadtree_max_depth, 0),
             ("solver_max_iterations", solver_max_iterations, 1),
@@ -710,8 +747,17 @@ class Seamline:
                     "image_path": "str",
                 },
             }
-            with _PolygonWriter(
-                output_mask, output_layer, schema, frame.crs.to_wkt()
+            first_level = grid_levels[0]
+            seed_only = initial_seam == "coverage_growth" and first_level.corridor_half_width is not None
+            solve_first = partial(
+                _markov._solve_node, grid_level=first_level, initialize_only=seed_only,
+            )
+            sampler = GridSampler(
+                frame.crs, memory_mb=sampling_batch_memory_mb,
+                sampling_workers=sampling_workers, base_spacing=grid_levels[-1].sample_spacing,
+            )
+            with closing(sampler), _PolygonWriter(
+                output_mask, output_layer, schema, frame.crs.to_wkt(),
             ) as writer:
                 completed = {}
                 for level in reversed(levels):
@@ -737,26 +783,41 @@ class Seamline:
                                 frame.crs.to_wkt(),
                                 solver_max_iterations,
                                 debug_logs,
-                                mesh_max_edge_length_by_seam_distance,
+                                {0: first_level.mesh_max_edge},
                                 seam_exploration_fraction,
                                 sampling_batch_memory_mb,
                             )
                         )
-                    results = _run_image_tasks(
-                        _markov._solve_node,
-                        args,
-                        input_paths=[f"markov_triangles:{node[0]}" for node in level],
-                        output_paths=[output_mask] * len(level),
-                        parallel=parallel,
-                        backend="process",
-                        workers=workers,
-                        concurrent_processing_backend=concurrent_processing_backend,
-                        dask_scheduler=dask_scheduler,
-                    )
+                    if level[0][0] == "root":
+                        results = [solve_first(*args[0], grid_sampler=sampler)]
+                    else:
+                        results = _run_image_tasks(
+                            solve_first,
+                            args,
+                            input_paths=[f"markov_triangles:{node[0]}" for node in level],
+                            output_paths=[output_mask] * len(level),
+                            parallel=parallel,
+                            backend="process",
+                            workers=workers,
+                            concurrent_processing_backend=concurrent_processing_backend,
+                            dask_scheduler=dask_scheduler,
+                        )
                     completed.update(
                         (node[0], result) for node, result in zip(level, results)
                     )
-                for name, geometry in completed["root"].items():
+                result = completed["root"]
+                report = (lambda message: _print_line(f"Triangle MRF: {message}")) if debug_logs else None
+                for grid_level in grid_levels[int(not seed_only):]:
+                    result = refine_grid_level(
+                        result, candidates, paths, terms, foreground, triangle_context,
+                        edge_cost, frame.crs.to_wkt(), solver_max_iterations, grid_level,
+                        seam_exploration_fraction,
+                        sampling_batch_memory_mb, _markov._solve_node, progress=report,
+                        grid_sampler=sampler,
+                    )
+                if report:
+                    report(f"source grid measurements: {sampler.hits:,} reused, {sampler.misses:,} sampled")
+                for name, geometry in result.items():
                     writer.write(
                         MultiPolygon(_polygon_parts(geometry)),
                         {

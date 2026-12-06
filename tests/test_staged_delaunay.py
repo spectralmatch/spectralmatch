@@ -1,4 +1,4 @@
-"""Uniform Delaunay geometry, single-node optimization and measured seam costs."""
+"""Delaunay geometry, corridor refinement and measured seam costs."""
 import importlib
 import numpy as np
 import geopandas as gpd
@@ -8,6 +8,7 @@ from shapely.geometry import box, LineString
 from spectralmatch import markov_triangles
 from spectralmatch.seamline._delaunay_mesh import DelaunayMesh, validate_curve
 from spectralmatch.seamline._markov_exploration import explore
+from spectralmatch.seamline._markov_refinement import parse_grid_levels, refine_grid_level, split_by_ownership
 from spectralmatch.seamline._markov_cost import CostExpression, DEFAULT_EDGE_COST
 from .test_markov_triangles import _inputs, _assert_partition
 
@@ -30,6 +31,20 @@ def test_delaunay_has_many_edge_angles_and_is_reproducible():
     delta=np.array([np.asarray(line.coords)[-1]-np.asarray(line.coords)[0] for line in edges])
     remainder=np.mod(np.degrees(np.arctan2(delta[:,1],delta[:,0])),45)
     assert ((remainder>1)&(remainder<44)).mean()>.75
+
+
+@pytest.mark.parametrize('height', [1e-7, 0.5])
+def test_stalled_edge_is_tolerated_only_on_roundoff_sliver(monkeypatch, height):
+    mesh = DelaunayMesh([box(0, 0, 5, 5)] * 2, 1e-7, 100)
+    face = shapely.Polygon([(0, 0), (0.5, 0.5), (1, 1 + height)])
+    monkeypatch.setattr(mesh, '_seed_points', lambda length: None)
+    monkeypatch.setattr(mesh, '_faces', lambda: ([face], np.ones((1, 2), dtype=bool)))
+    monkeypatch.setattr(mesh, '_add_vertices', lambda points: 0)
+    if height == 1e-7:
+        assert mesh.build(0.5)[0] == [face]
+    else:
+        with pytest.raises(ValueError, match="stalled at coordinate precision"):
+            mesh.build(0.5)
 
 
 @pytest.mark.parametrize('expression,power', [
@@ -87,17 +102,51 @@ def test_failure_while_validating_a_provisional_route_propagates():
                 failure, length_power=1)
 
 
-@pytest.mark.parametrize('workers',[None,2])
-def test_public_run_preserves_coverage(tmp_path,workers):
-    source=_inputs(tmp_path,offsets=(0,8,16))
-    frame=gpd.read_file(source)
-    output=markov_triangles(frame.image_path.tolist(),str(tmp_path/'out.gpkg'),input_footprints=source,
-                            mesh_max_edge_length_by_seam_distance={0:2,3:2,10:5,40:12},
-                            edge_cost='{stat:edge_length}',image_threads=workers,quadtree_max_images_per_leaf=2)
-    _assert_partition(source,output)
+@pytest.mark.parametrize("workers", [None, 2])
+def test_public_run_preserves_coverage(tmp_path, workers):
+    source = _inputs(tmp_path, offsets=(0, 8, 16))
+    frame = gpd.read_file(source)
+    output = markov_triangles(
+        frame.image_path.tolist(), str(tmp_path / "out.gpkg"), input_footprints=source,
+        seam_grid_levels=[
+            {"mesh_max_edge": 12, "corridor_half_width": None, "sample_spacing": 4},
+            {"mesh_max_edge": 3, "corridor_half_width": 6, "sample_spacing": 2},
+            {"mesh_max_edge": 1, "corridor_half_width": 3, "sample_spacing": 1},
+        ],
+        edge_cost="{stat:edge_length}", image_threads=workers, quadtree_max_images_per_leaf=2,
+    )
+    _assert_partition(source, output)
 
 
-def test_each_node_optimizes_one_mesh(tmp_path,monkeypatch):
+def test_coverage_growth_seeds_a_first_corridor_and_later_full_level(tmp_path, monkeypatch):
+    source = _inputs(tmp_path, offsets=(0, 8, 16))
+    frame = gpd.read_file(source)
+    dispatches = []
+    solve = m._solve_node
+
+    def record(*args, **kwargs):
+        dispatches.append((kwargs["grid_level"].corridor_half_width,
+                           kwargs.get("initialize_only", False),
+                           kwargs.get("initial_ownership") is not None))
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(m, "_solve_node", record)
+    output = markov_triangles(
+        frame.image_path.tolist(), str(tmp_path / "seeded.gpkg"),
+        input_footprints=source, initial_seam="coverage_growth",
+        seam_grid_levels=[
+            {"mesh_max_edge": 8, "corridor_half_width": 5, "sample_spacing": 4},
+            {"mesh_max_edge": 4, "corridor_half_width": None, "sample_spacing": 2},
+        ],
+        edge_cost="{stat:edge_length}",
+    )
+    assert dispatches[0] == (5, True, False)
+    assert (5, False, True) in dispatches[1:]
+    assert dispatches[-1] == (None, False, True)
+    _assert_partition(source, output)
+
+
+def test_single_size_optimizes_one_mesh(tmp_path,monkeypatch):
     source=_inputs(tmp_path,offsets=(0,8))
     records=[]
     module=importlib.import_module('spectralmatch.seamline._markov_exploration')
@@ -109,7 +158,9 @@ def test_each_node_optimizes_one_mesh(tmp_path,monkeypatch):
         return result
     monkeypatch.setattr(module,'explore',solve)
     output=markov_triangles(gpd.read_file(source).image_path.tolist(),str(tmp_path/'out.gpkg'),
-                            input_footprints=source,mesh_max_edge_length_by_seam_distance={0:2,3:2,10:5,40:12},
+                            input_footprints=source, seam_grid_levels=[
+                                {"mesh_max_edge": 12, "corridor_half_width": None, "sample_spacing": 4},
+                            ],
                             edge_cost='{stat:edge_length}',seam_exploration_fraction=1)
     assert len(records) == 1
     _assert_partition(source,output)
@@ -127,3 +178,81 @@ def test_projected_boundary_roundoff_preserves_valid_coverage():
         for owner in np.flatnonzero(owners):
             assert face.difference([a, b][owner]).area <= precision*face.length*16
     assert shapely.union_all(faces).symmetric_difference(a.union(b)).area < .001
+
+
+
+def test_grid_levels_require_a_previous_seam_for_a_corridor():
+    profile = [{"mesh_max_edge": 12, "corridor_half_width": 40, "sample_spacing": 8},
+               {"mesh_max_edge": 4, "corridor_half_width": 10, "sample_spacing": 2}]
+    with pytest.raises(ValueError, match="corridor_half_width must be null"):
+        parse_grid_levels(profile, None)
+    levels = parse_grid_levels(profile, "coverage_growth")
+    assert [level.corridor_half_width for level in levels] == [40, 10]
+    assert levels[1].idw_radius == 4
+    assert levels[0].sampling_method == "bilinear"
+
+
+@pytest.mark.parametrize("spacing", [0, -2, 3, 16, float("nan")])
+def test_grid_levels_require_nested_spacing(spacing):
+    profile = [{"mesh_max_edge": 12, "corridor_half_width": None, "sample_spacing": 8},
+               {"mesh_max_edge": 4, "corridor_half_width": 10, "sample_spacing": spacing}]
+    with pytest.raises(ValueError, match="sample_spacing"):
+        parse_grid_levels(profile, None)
+
+
+def test_grid_levels_can_use_the_same_spacing_at_a_finer_mesh():
+    profile = [{"mesh_max_edge": 12, "corridor_half_width": None, "sample_spacing": 8},
+               {"mesh_max_edge": 4, "corridor_half_width": 10, "sample_spacing": 8}]
+    assert [level.sample_spacing for level in parse_grid_levels(profile, None)] == [8, 8]
+
+
+def test_incomplete_incumbent_cannot_replace_mesh_coverage():
+    faces = [box(0, 0, 10, 10)]
+    previous = [box(0, 0, 4, 10), box(6, 0, 10, 10)]
+    with pytest.raises(ValueError, match="Cannot preserve incumbent ownership"):
+        split_by_ownership(faces, np.ones((1, 2), dtype=bool), previous, faces * 2, 1e-6)
+
+
+def test_clipped_child_can_be_eligible_for_incumbent():
+    face = box(0, 0, 10, 10)
+    original = [box(0, 0, 4, 10), box(4, 0, 10, 10)]
+    visible = np.array([[True, False]])
+    faces, allowed, labels = split_by_ownership([face], visible, original, [face, original[1]], 1e-6)
+    assert len(faces) == 2
+    assert allowed[np.arange(len(faces)), labels].all()
+    assert shapely.union_all(faces).equals(face)
+    with pytest.raises(ValueError, match="Cannot preserve incumbent ownership outside eligible coverage"):
+        split_by_ownership([face], visible, original, [face, box(5, 0, 10, 10)], 1e-6)
+
+
+def test_corridor_keeps_all_labels_eligible_and_freezes_exterior():
+    left = box(0, 0, 60, 100)
+    right = box(60, 0, 120, 100)
+    original = [{"left": box(0, 0, 105, 100)}, {"right": box(15, 0, 120, 100)},
+                {"contained": box(59, 25, 70, 75)}]
+    level, = parse_grid_levels(
+        [{"mesh_max_edge": 5, "corridor_half_width": 16, "sample_spacing": 2}], "coverage_growth"
+    )
+    calls = []
+
+    def solve(active, *args, initial_ownership, sampling_candidates,
+              grid_level, grid_sampler, diagnostics):
+        assert sampling_candidates == original
+        assert grid_level is level
+        assert initial_ownership[2].is_empty
+        edited = active[0]["left"].intersection(active[1]["right"])
+        calls.append(edited)
+        sliver = edited.intersection(box(60, 25, 63, 75))
+        diagnostics["changed"] = True
+        return {"left": initial_ownership[0],
+                "right": initial_ownership[1].difference(sliver), "contained": sliver}
+
+    result = refine_grid_level({"left": left, "right": right}, original, {}, [],
+                               shapely.Polygon(), {}, "", "", 25, level, 1., 16, solve)
+    assert len(calls) == 1
+    # Rounded endpoint buffers may extend into the frozen halo.
+    assert calls[0].intersection(left.union(right)).equals(box(44, 0, 76, 100))
+    assert result["contained"].equals(box(60, 25, 63, 75))
+    assert set(result) == {"left", "right", "contained"}
+    assert abs(sum(g.area for g in result.values()) - left.union(right).area) < 1e-6
+    assert shapely.union_all(list(result.values())).equals(left.union(right))

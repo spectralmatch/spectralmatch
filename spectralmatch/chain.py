@@ -242,9 +242,12 @@ def pipeline(
                                      '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))'),
     markov_seamline_foreground_path: str | None = None,
     markov_seamline_foreground_layer: str | None = None,
-    markov_seamline_mesh_max_edge_length_by_seam_distance: dict = {0: 200},
+    markov_seamline_initial_seam: str | None = None,
+    markov_seamline_seam_grid_levels: list | None = None,
+    markov_seamline_mesh_max_edge_length_by_seam_distance: dict | list | None = None,
     markov_seamline_seam_exploration_fraction: float = 0.1,
     markov_seamline_sampling_batch_memory_mb: float = 256,
+    markov_seamline_sampling_workers: int = 1,
     markov_seamline_quadtree_max_images_per_leaf: int = 16,
     markov_seamline_quadtree_overlap: float = 0.1,
     markov_seamline_quadtree_max_depth: int = 8,
@@ -321,9 +324,12 @@ def pipeline(
         markov_seamline_edge_cost: Raw per-cut-edge expression; defaults to native Laplacian difference plus 0.25 times magnitude at 100 CRS units.
         markov_seamline_foreground_path: Optional polygon mask forbidding seams through protected interiors; infeasible coverage raises ValueError.
         markov_seamline_foreground_layer: Optional layer in foreground_path; None reads the default layer.
-        markov_seamline_mesh_max_edge_length_by_seam_distance: Distance-to-size mapping in projected CRS units. The largest size sets the uniform mesh.
+        markov_seamline_initial_seam: Optional coverage_growth initializer for the first grid level.
+        markov_seamline_seam_grid_levels: Ordered mesh, corridor, sampling and IDW settings in projected CRS units.
+        markov_seamline_mesh_max_edge_length_by_seam_distance: Legacy distance-to-size mesh profile.
         markov_seamline_seam_exploration_fraction: Additional fresh-edge fraction per mesh pass (0.1).
         markov_seamline_sampling_batch_memory_mb: Temporary sample-buffer target per worker (256).
+        markov_seamline_sampling_workers: Dedicated source sampling processes for the root and refinement levels.
         markov_seamline_quadtree_max_images_per_leaf: Positive label-count target for quadtree leaves; defaults to 16.
         markov_seamline_quadtree_overlap: Child-block overlap fraction in (0, 0.5); defaults to 0.1.
         markov_seamline_quadtree_max_depth: Nonnegative quadtree subdivision limit; defaults to 8.
@@ -903,9 +909,12 @@ def pipeline(
                     edge_cost=markov_seamline_edge_cost,
                     foreground_path=markov_seamline_foreground_path,
                     foreground_layer=markov_seamline_foreground_layer,
+                    initial_seam=markov_seamline_initial_seam,
+                    seam_grid_levels=markov_seamline_seam_grid_levels,
                     mesh_max_edge_length_by_seam_distance=markov_seamline_mesh_max_edge_length_by_seam_distance,
                     seam_exploration_fraction=markov_seamline_seam_exploration_fraction,
                     sampling_batch_memory_mb=markov_seamline_sampling_batch_memory_mb,
+                    sampling_workers=markov_seamline_sampling_workers,
                     quadtree_max_images_per_leaf=markov_seamline_quadtree_max_images_per_leaf,
                     quadtree_overlap=markov_seamline_quadtree_overlap,
                     quadtree_max_depth=markov_seamline_quadtree_max_depth,

@@ -19,6 +19,7 @@ from shapely.ops import unary_union
 
 from spectralmatch import Seamline, create_footprints, markov_triangles
 from spectralmatch.cli import _build_cli
+from spectralmatch.seamline._markov_grid import _Readers
 from spectralmatch.seamline.markov_triangles import _alpha_expansion
 from .utils_test import create_dummy_raster
 from .test_dask_execution import _install_fake_dask
@@ -26,6 +27,19 @@ from .test_dask_execution import _install_fake_dask
 pytest.importorskip("maxflow")
 pytest.importorskip("shapely", minversion="2.1")
 module = importlib.import_module("spectralmatch.seamline.markov_triangles")
+
+
+def _record_grid_reads(monkeypatch):
+    reads = []
+    original = _Readers.sample
+
+    def record(self, path, points, bands, gsd, *args):
+        name = os.path.splitext(os.path.basename(path))[0]
+        reads.append((name, gsd, bands))
+        return original(self, path, points, bands, gsd, *args)
+
+    monkeypatch.setattr(_Readers, "sample", record)
+    return reads
 
 
 def _edge_expression(specification):
@@ -334,7 +348,7 @@ def test_resume_failure_marker_and_input_protection(tmp_path, monkeypatch):
     monkeypatch.setattr(
         module,
         "_solve_node",
-        lambda *args: (_ for _ in ()).throw(RuntimeError("worker failed")),
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("worker failed")),
     )
     assert _run(source, output, resume_from_outputs="validate") == output
     with pytest.raises(RuntimeError, match="worker failed"):
@@ -494,24 +508,17 @@ def test_default_band_and_explicit_band_selection(tmp_path, monkeypatch):
             crs="EPSG:32604",
             transform=(row.geometry.bounds[0], 1, 0, 16, 0, -1),
         )
-    actual = module._laplacian
-    selected = []
-
-    def capture(candidate, paths, coordinates, bands, spacing, sampler):
-        selected.append(bands)
-        return actual(candidate, paths, coordinates, bands, spacing, sampler)
-
-    monkeypatch.setattr(module, "_laplacian", capture)
+    reads = _record_grid_reads(monkeypatch)
     _run(source, str(tmp_path / "rgb.gpkg"), mesh_max_edge_length_by_seam_distance={0: 4})
-    assert selected and set(selected) == {(1,)}
-    selected.clear()
+    assert {bands for _, _, bands in reads} == {(1,)}
+    reads.clear()
     _run(
         source,
         str(tmp_path / "red.gpkg"),
         mesh_max_edge_length_by_seam_distance={0: 4},
         edge_cost=_edge_expression([["laplacian_difference", 1, [1], [2]]]),
     )
-    assert selected and set(selected) == {(2,)}
+    assert {bands for _, _, bands in reads} == {(2,)}
 
 
 def test_validate_resume_replaces_corrupt_output(tmp_path):
@@ -600,9 +607,9 @@ def test_zero_weights_skip_reads_and_match_difference_only(tmp_path, monkeypatch
         ["does-not-exist.tif", 0, [1], [1]],
         ["laplacian_magnitude", 0, [1], [1]],
     ]
-    actual = module._RasterSampler.sample
+    actual = _Readers.sample
     monkeypatch.setattr(
-        module._RasterSampler,
+        _Readers,
         "sample",
         lambda *args, **kwargs: pytest.fail("Disabled terms must not read pixels"),
     )
@@ -610,7 +617,7 @@ def test_zero_weights_skip_reads_and_match_difference_only(tmp_path, monkeypatch
         source, str(tmp_path / "none.gpkg"), edge_cost=_edge_expression(disabled)
     )
     _assert_partition(source, result)
-    monkeypatch.setattr(module._RasterSampler, "sample", actual)
+    monkeypatch.setattr(_Readers, "sample", actual)
     difference = [["laplacian_difference", 1, [1], [1]]]
     a = gpd.read_file(
         _run(
@@ -789,14 +796,7 @@ def test_existing_seamline_methods_match_substrings(tmp_path, method):
 
 def test_scales_are_independent_of_mesh_and_shared_between_terms(tmp_path, monkeypatch):
     source = _inputs(tmp_path)
-    actual = module._laplacian
-    calls = []
-
-    def capture(candidate, paths, coordinates, bands, gsd, sampler):
-        calls.append((next(iter(candidate)), gsd))
-        return actual(candidate, paths, coordinates, bands, gsd, sampler)
-
-    monkeypatch.setattr(module, "_laplacian", capture)
+    calls = _record_grid_reads(monkeypatch)
     variables = [
         ["laplacian_difference", 1, {"largest": [1, 3]}, [1]],
         ["laplacian_magnitude", 0.25, {"largest": [1, 3]}, [1]],
@@ -809,7 +809,7 @@ def test_scales_are_independent_of_mesh_and_shared_between_terms(tmp_path, monke
             mesh_max_edge_length_by_seam_distance={0: spacing},
             edge_cost=_edge_expression(variables),
         )
-        assert sorted(set(calls)) == [
+        assert sorted({(name, gsd) for name, gsd, _ in calls}) == [
             ("image0", 1),
             ("image0", 3),
             ("image1", 1),
@@ -870,13 +870,7 @@ def test_native_defaults_and_mixed_image_resolutions(tmp_path, monkeypatch):
     expression = CostExpression(default, "edge")
     _, _, terms = module._sources(frame, "image", expression.specifications)
     assert [term[3] for term in terms] == [(0.5,), (100,)]
-    actual, calls = module._laplacian, []
-
-    def capture(candidate, paths, coordinates, bands, gsd, sampler):
-        calls.append((next(iter(candidate)), gsd, bands))
-        return actual(candidate, paths, coordinates, bands, gsd, sampler)
-
-    monkeypatch.setattr(module, "_laplacian", capture)
+    calls = _record_grid_reads(monkeypatch)
     result = _run(source, str(tmp_path / "native.gpkg"), mesh_max_edge_length_by_seam_distance={0: 4})
     _assert_partition(source, result)
     assert sorted(set(calls)) == [
@@ -927,13 +921,7 @@ def test_native_external_resolution_and_reprojection(tmp_path):
 
 def test_native_alias_reuses_matching_explicit_resolution(tmp_path, monkeypatch):
     source = _inputs(tmp_path)
-    actual, calls = module._laplacian, []
-
-    def capture(candidate, paths, coordinates, bands, gsd, sampler):
-        calls.append((next(iter(candidate)), gsd))
-        return actual(candidate, paths, coordinates, bands, gsd, sampler)
-
-    monkeypatch.setattr(module, "_laplacian", capture)
+    calls = _record_grid_reads(monkeypatch)
     _run(
         source,
         str(tmp_path / "aliases.gpkg"),
@@ -943,7 +931,7 @@ def test_native_alias_reuses_matching_explicit_resolution(tmp_path, monkeypatch)
             ["missing.tif", 0, ["native"], [1]],
         ]),
     )
-    assert sorted(set(calls)) == [("image0", 1), ("image1", 1)]
+    assert sorted({(name, gsd) for name, gsd, _ in calls}) == [("image0", 1), ("image1", 1)]
 
 
 @pytest.mark.parametrize("external", [False, True])
@@ -1128,7 +1116,7 @@ def test_constant_profile_limits_shared_triangle_edge_lengths():
 
 def test_no_raster_cost_reads_when_all_edges_have_the_same_forced_image(tmp_path, monkeypatch):
     source = _inputs(tmp_path, offsets=(0, 40))
-    monkeypatch.setattr(module, '_shared_samples',
+    monkeypatch.setattr(_Readers, 'sample',
                         lambda *a, **k: pytest.fail('Disjoint images have no seam edges to sample'))
     _assert_partition(source, _run(source, str(tmp_path/'disjoint.gpkg'),
                                   mesh_max_edge_length_by_seam_distance={0: 4}))
@@ -1156,7 +1144,10 @@ def test_sampling_only_eligible_labels_preserves_feasible_costs(monkeypatch):
         full(np.array([0, 1]), np.array([1, 2])))
 
 
-def test_triangle_api_has_only_the_edge_length_mesh_control():
+def test_triangle_api_exposes_grid_levels_and_legacy_mesh_alias():
     params = inspect.signature(markov_triangles).parameters
     assert {name for name in params if name.startswith('mesh_')} == {'mesh_max_edge_length_by_seam_distance'}
-    assert params['mesh_max_edge_length_by_seam_distance'].default == {0: 200}
+    assert params['mesh_max_edge_length_by_seam_distance'].default is None
+    assert params['seam_grid_levels'].default is None
+    assert params['initial_seam'].default is None
+    assert params['sampling_workers'].default == 1

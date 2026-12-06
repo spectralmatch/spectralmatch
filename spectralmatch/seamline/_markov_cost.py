@@ -15,7 +15,10 @@ DEFAULT_EDGE_COST = ('{stat:edge_length} * (laplacian_difference(gsds=["native"]
                      '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))')
 TRIANGLE_STATS = {"triangle_area", "center_distance", "polygon_area", "seed_distance",
                   "has_seed", "boundary_clearance", "coverage_count"}
-RASTER_FUNCTIONS = {"laplacian_difference", "laplacian_magnitude", "raster_cost"}
+RASTER_FUNCTIONS = {
+    "laplacian_difference", "laplacian_magnitude", "raster_cost",
+    "brightness_difference", "edge_mismatch", "local_texture",
+}
 
 
 class CostExpression:
@@ -115,8 +118,10 @@ class CostExpression:
                             or (scale(node.right) and metric(node.left)))
             return False
         self.metric = scope == "edge" and metric(tree) and not any(
-            isinstance(selection, dict) and "smallest" in selection
-            for spec in self.specifications for selection in spec[2:])
+            spec[0] == "local_texture"
+            or any(isinstance(selection, dict) and "smallest" in selection for selection in spec[2:])
+            for spec in self.specifications
+        )
 
         def length_power(node):
             """Recognize homogeneous length scaling without changing the expression.

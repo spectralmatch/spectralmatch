@@ -192,17 +192,22 @@ markov_triangles(
     triangle_cost="0",
     edge_cost=('{stat:edge_length} * (laplacian_difference(gsds=["native"], bands=[1]) + '
                '0.25 * laplacian_magnitude(gsds=[100], bands=[1]))'),
-    mesh_max_edge_length_by_seam_distance={0: 200},
+    initial_seam="coverage_growth",
+    seam_grid_levels=[
+        {"mesh_max_edge": 200, "corridor_half_width": None, "sample_spacing": 20},
+        {"mesh_max_edge": 30, "corridor_half_width": 60, "sample_spacing": 10},
+        {"mesh_max_edge": 4, "corridor_half_width": 20, "sample_spacing": 2},
+    ],
+    sampling_workers=4,
     seam_exploration_fraction=0.1,
     sampling_batch_memory_mb=256,
     image_threads=4,
 )
 ```
 
-There is no compatibility layer for the former distance-to-footprint curve, scalar mesh size, ranking/weight parameters,
-or `input_polygons` alias. Use `input_footprints`, `triangle_cost`, `edge_cost`,
-and `mesh_max_edge_length_by_seam_distance`. Pipeline calls expose the same names with the
-`markov_seamline_` prefix.
+Pipeline calls expose the same names with the `markov_seamline_` prefix.
+Existing `mesh_max_edge_length_by_seam_distance` configurations are translated
+to grid levels when supplied without `seam_grid_levels`.
 
 ### Cost expressions
 
@@ -243,13 +248,18 @@ Edge expressions accept `{stat:edge_length}` and these raster functions:
 
 | Function | Reduced per-edge cost |
 | --- | --- |
-| `laplacian_difference(gsds=["native"], bands=[1])` | Absolute inter-image Laplacian difference, reduced over bands, then scales, then maximized along the edge. |
-| `laplacian_magnitude(gsds=[100], bands=[1])` | Each image's absolute Laplacian reduced over bands/scales and maximized along the edge, then averaged between the two images. |
-| `raster_cost("cost.tif", gsds=["native"], bands=[1])` | Direct nonnegative raster samples, reduced over bands/scales and maximized along the edge. |
+| `brightness_difference(bands=[7])` | Absolute difference in brightness between the two sources. |
+| `edge_mismatch(bands=[7])` | Absolute directional Sobel differences between the two sources. |
+| `local_texture(bands=[7])` | Sum of the smaller absolute directional gradients of the two sources. |
+| `laplacian_difference(gsds=["native"], bands=[1])` | Absolute difference between the two Laplacians. |
+| `laplacian_magnitude(gsds=[100], bands=[1])` | Mean of the absolute Laplacian magnitudes of the two sources. |
+| `raster_cost("cost.tif", gsds=["native"], bands=[1])` | Nonnegative values from a cost raster. |
 
-Single selections use `[value]`; multiple values require a reducer dictionary,
-for example `gsds={"average": ["native", 4]}` or `bands={"largest": [1,2,3]}`.
-Reducers are `average`, `largest`, and `smallest`. Bands are one-based integers;
+The solver interpolates each term from the common grid and averages measurements
+along the candidate edge. Use `{stat:edge_length}` to integrate a cost per unit
+length. A flat multi-band list in a Shen term uses an average. Other multi-value
+selections use reducer dictionaries such as `gsds={"average": ["native", 4]}`
+or `bands={"largest": [1,2,3]}`. Bands are one-based.
 GSDs are positive integer CRS distances or `"native"`. Native built-in sampling
 uses the finest input pixel-axis resolution; external rasters use their own
 resolution in the working CRS. Expressions support arithmetic, comparisons,
@@ -264,10 +274,18 @@ triangulation preserve required boundaries; no minimum-angle refinement is used.
 Single-source interiors remain whole polygons. A face needs at least one source
 covering it completely.
 
-Each quadtree node uses one uniform mesh. The largest value in
-`mesh_max_edge_length_by_seam_distance` sets the maximum overlap edge length
-in projected CRS units. The example uses `{0: 200}`. Earlier multi-entry
-mappings use the same maximum.
+Each level sets the mesh maximum edge length, corridor half-width, and sample
+spacing in the projected CRS. The first corridor must be null when
+`initial_seam` is null. Set `initial_seam="coverage_growth"` to use the geometry
+initializer as the first level's incumbent. A null corridor covers the eligible
+area, and a numeric corridor holds ownership outside its band fixed. Later
+corridors follow the solved ownership from the preceding level.
+
+An integer ratio between neighboring sample spacings keeps the grids nested.
+Each level can specify `sampling_method` (`nearest`, `bilinear`, or `average`) and
+`sample_size`, the square support's side length in CRS units. A zero size uses
+point samples. Average sampling requires a positive size. The `idw_radius` and
+`idw_power` set the interpolation neighborhood and distance decay.
 
 Geometric initialization uses locally least-covered regions within each connected
 candidate component. Distances grow along valid mesh adjacencies, never through
@@ -287,12 +305,10 @@ same candidate pair and verifies every edge of the proposed seam before
 accepting a lower-cost assignment. If verification exceeds the remaining
 budget, it keeps the initial assignment.
 
-Raster sample coordinates and five-point Laplacians are generated in bounded
-batches; even one long edge can span batches without changing sample positions or
-reduction order. Terms share bands/scales/sample reads within a batch. Only reduced,
-symmetric candidate-pair costs remain in RAM. `sampling_batch_memory_mb` is a
-conservative temporary-buffer target PER WORKER, not a cap on total memory: mesh,
-geometry, graph, GDAL caches and stored scalar costs are additional.
+The solver batches edge queries, reads eligible source tiles, and caches
+measurements across levels. Cache reuse requires the same ground coordinates,
+source, and sampling support. The sampling memory budget bounds the raster
+cache and working batches. Graph and geometry storage are separate.
 
 Graph cuts find move-local solutions. Fully measured positive sums of metric edge
 terms use alpha expansion; provisional costs and other supported symmetric
@@ -305,10 +321,12 @@ Quadtree defaults remain 16 images per leaf, 0.1 child overlap, and depth 8. Par
 combine child mosaics and retain omitted original images as eligible candidates.
 The hierarchy still restricts some child decisions; this is not a global optimality
 guarantee. Each node has a three-million-face safety budget. Parallel workers operate
-on separate nodes; the final root uses one worker.
+on separate coarse nodes. The root and subsequent refinement solves can use
+`sampling_workers` dedicated source readers. A connected refinement corridor
+contains all eligible labels, including at junctions.
 
-The existing coordinate-roundoff tolerance, native fallback sampling, genuine
-NoData errors, output staging, and completed-output reuse remain in effect.
+The existing coordinate-roundoff tolerance, output staging, and completed-output
+reuse remain in effect.
 `debug_logs=True` reports mesh and measured-edge counts. The parent writes the
 GeoPackage; incomplete markers prevent reuse after failure. Reuse modes remain
 `"no"`, `"yes"`, and `"validate"`.

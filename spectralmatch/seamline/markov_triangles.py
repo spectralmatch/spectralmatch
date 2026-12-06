@@ -30,6 +30,8 @@ from .footprints import _polygon_parts
 from ..utils_logging import _print_line
 
 _LAPLACIAN_VARIABLES = {"laplacian_difference", "laplacian_magnitude"}
+_SHEN_VARIABLES = {"brightness_difference", "edge_mismatch", "local_texture"}
+_IMAGE_VARIABLES = _LAPLACIAN_VARIABLES | _SHEN_VARIABLES
 
 
 # Bound mesh size independently of pixel-sampling batches.
@@ -51,22 +53,28 @@ def _mesh(coverages, edge_length=20, progress=None):
 
 def _adjacency(faces):
     """Find full or partial shared edges, excluding point-only contacts."""
+    faces = np.asarray(faces, dtype=object)
     tree = STRtree(faces)
     pairs = tree.query(faces, predicate="intersects").T
-    edges, segments = [], []
-    for a, b in pairs[pairs[:, 0] < pairs[:, 1]]:
-        shared = faces[a].intersection(faces[b])
-        # A forced (single-source) region in the adaptive mesh may have holes
-        # and meet a triangle along several disjoint edges. Keep every edge.
-        pending = [shared]
+    pairs = pairs[pairs[:, 0] < pairs[:, 1]]
+    shared = shapely.intersection(faces[pairs[:, 0]], faces[pairs[:, 1]])
+    kinds = shapely.get_type_id(shared)
+    # Most mesh faces have one shared segment. Batch that case and unwrap
+    # collections only where a clipped edge has more than one part.
+    indexes = np.flatnonzero((kinds == 1) & (shapely.length(shared) > 0))
+    segments = list(shared[indexes])
+    edges = indexes.tolist()
+    for index in np.flatnonzero(np.isin(kinds, (5, 7))):
+        pending = [shared[index]]
         while pending:
             part = pending.pop()
             if part.geom_type == "LineString" and part.length > 0:
-                edges.append((a, b))
+                edges.append(index)
                 segments.append(part)
             elif part.geom_type in {"MultiLineString", "GeometryCollection"}:
                 pending.extend(part.geoms)
-    return np.asarray(edges, dtype=int).reshape(-1, 2), segments
+    order = np.argsort(edges, kind="stable")
+    return pairs[np.asarray(edges, dtype=int)[order]], [segments[i] for i in order]
 
 
 def _clip_candidates(candidates, bounds):
@@ -145,7 +153,7 @@ def _variables(specification):
         variable, weight, scales, channels = term
         if not isinstance(variable, str) or not variable.strip():
             raise ValueError(
-                "Variable must be laplacian_difference, laplacian_magnitude, or a raster path."
+                "Raster cost variable must be a built-in feature or a raster path."
             )
         if (
             isinstance(weight, bool)
@@ -170,6 +178,8 @@ def _variables(specification):
                 reducer, values = None, selection
             if not isinstance(values, (tuple, list)) or not values:
                 raise ValueError(f"{kind} must be a nonempty list.")
+            if reducer is None and len(values) > 1 and kind == "bands" and variable in _SHEN_VARIABLES:
+                reducer = "average"
             if reducer is not None and len(values) < 2:
                 raise ValueError(
                     f"{kind} aggregation requires at least two values; use a plain one-item list for a single value."
@@ -252,7 +262,7 @@ def _sources(frame, image_field_name, specification):
     for variable, weight, scale_reducer, scales, band_reducer, bands in _variables(
         specification
     ):
-        if variable in _LAPLACIAN_VARIABLES:
+        if variable in _IMAGE_VARIABLES:
             count = min(band_counts)
             resolution = min(resolutions)
         else:
@@ -316,6 +326,7 @@ class _RasterSampler:
         self.crs = crs
         self.datasets = {}
         self.tiles = OrderedDict()
+        self._window_size = 256
 
     def close(self):
         """Release cached windows and GDAL datasets before a worker returns."""
@@ -355,8 +366,9 @@ class _RasterSampler:
             & (rows < dataset.RasterYSize)
         )
         result = np.full((len(coordinates), len(bands)), np.nan)
+        size = self._window_size
         unique, groups = np.unique(
-            np.column_stack((cols[inside] // 256, rows[inside] // 256)),
+            np.column_stack((cols[inside] // size, rows[inside] // size)),
             axis=0,
             return_inverse=True,
         )
@@ -364,10 +376,9 @@ class _RasterSampler:
         starts = np.r_[0, np.cumsum(np.bincount(groups, minlength=len(unique)))]
         for tile, (tx, ty) in enumerate(unique):
             selected = inside[order[starts[tile] : starts[tile + 1]]]
-            xoff, yoff = int(tx * 256), int(ty * 256)
-            width, height = min(256, dataset.RasterXSize - xoff), min(
-                256, dataset.RasterYSize - yoff
-            )
+            xoff, yoff = int(tx * size), int(ty * size)
+            width = min(size, dataset.RasterXSize - xoff)
+            height = min(size, dataset.RasterYSize - yoff)
             for channel, number in enumerate(bands):
                 tile_key = (path, gsd, number, int(tx), int(ty))
                 if tile_key not in self.tiles:
@@ -482,7 +493,8 @@ def _edge_samples(segments, spacing):
 # Earlier raster stages can initialize a GDAL thread pool before node workers fork.
 # Keep reads and warps serial inside each node; independent nodes still run in parallel.
 @gdal.config_option("GDAL_NUM_THREADS", "1")
-def _shared_samples(candidates, paths, plans, terms, crs, edge_visibility=None):
+def _shared_samples(candidates, paths, plans, terms, crs, edge_visibility=None,
+                    *, minimum_spacing=0, sampler=None):
     """Batch all requested bands and coordinates per raster/GSD, sharing built-in Laplacians and repeated external reads."""
     groups = {}
     for variable, _, _, scales, _, bands in terms:
@@ -492,8 +504,10 @@ def _shared_samples(candidates, paths, plans, terms, crs, edge_visibility=None):
                 (source, gsd), {"bands": set(), "spacings": set()}
             )
             group["bands"].update(bands)
-            group["spacings"].add(min(scales))
-    sampler = _RasterSampler(crs)
+            group["spacings"].add(max(min(scales), minimum_spacing))
+    owns_sampler = sampler is None
+    if owns_sampler:
+        sampler = _RasterSampler(crs)
     try:
         for (source, gsd), group in groups.items():
             bands = tuple(sorted(group["bands"]))
@@ -540,7 +554,8 @@ def _shared_samples(candidates, paths, plans, terms, crs, edge_visibility=None):
                     )
                 group["values"] = values
     finally:
-        sampler.close()
+        if owns_sampler:
+            sampler.close()
     return groups
 
 
@@ -722,12 +737,13 @@ def _triangle_unaries(faces, visible, candidates, components, allowed, context,
 
 def _solve_node(candidates, paths, terms, foreground, triangle_context, edge_expression,
                 crs, max_iterations, debug_logs, mesh_max_edge_length_by_seam_distance=None,
-                seam_exploration_fraction=.1, sampling_batch_memory_mb=256):
-    """Solve one seam graph for this node."""
+                seam_exploration_fraction=.1, sampling_batch_memory_mb=256, *,
+                initial_ownership=None, sampling_candidates=None, diagnostics=None,
+                grid_level=None, grid_sampler=None, initialize_only=False):
+    """Solve a coarse node or a pinned refinement patch."""
     from ._delaunay_mesh import DelaunayMesh, DEFAULT_CURVE
     from ._markov_cost import CostExpression
     from ._markov_exploration import initialize, explore
-    from ._markov_sampling import expression_costs
     if len(candidates) == 1:
         return candidates[0]
     started = perf_counter()
@@ -742,6 +758,12 @@ def _solve_node(candidates, paths, terms, foreground, triangle_context, edge_exp
     edge_length = max(curve.values())
     progress(f"building mesh for {len(candidates)} candidates at edge length {edge_length:g}")
     faces, visible = mesh.build(edge_length, progress=progress)
+    if initial_ownership is not None:
+        from ._markov_refinement import split_by_ownership
+        faces, visible, incumbent_labels = split_by_ownership(
+            faces, visible, initial_ownership, coverages, precision)
+    if diagnostics is not None:
+        diagnostics["faces"] = len(faces)
     progress("finding shared edges")
     edges, segments = _adjacency(faces)
     blocked = np.array([not foreground.is_empty and segment.intersection(foreground).length > 0
@@ -753,36 +775,81 @@ def _solve_node(candidates, paths, terms, foreground, triangle_context, edge_exp
     allowed = np.ones((count,len(candidates)),dtype=bool)
     np.logical_and.at(allowed,components,visible)
     if not allowed.any(axis=1).all():
+        if initial_ownership is not None:
+            raise ValueError("Cannot preserve incumbent ownership under refinement constraints")
         raise ValueError("Foreground constraints are infeasible: no single image covers a protected region")
     keep = components[edges[:,0]] != components[edges[:,1]]
     edges = components[edges[keep]]
     segments = [segment for segment,retain in zip(segments,keep) if retain]
-    grouped_faces = faces if count == len(faces) else [
-        unary_union([faces[i] for i in np.flatnonzero(components==group)]) for group in range(count)]
-    initial,distances,has_seed,clearance = initialize(grouped_faces,allowed,coverages,edges,segments)
-    unary = _triangle_unaries(faces,visible,candidates,components,allowed,triangle_context,
-                              distances,has_seed,clearance)
-    del distances,has_seed,clearance,grouped_faces,graph
+    triangle = CostExpression(triangle_context["expression"], "triangle")
+    constant = not (triangle.fields or triangle.stats or triangle.summaries)
+    if initial_ownership is not None:
+        initial = np.empty(count, dtype=int)
+        initial[components] = incumbent_labels
+        if (not np.array_equal(initial[components], incumbent_labels)
+                or not allowed[np.arange(count), initial].all()):
+            raise ValueError("Cannot preserve incumbent ownership under refinement constraints")
+    if initial_ownership is not None and constant and not initialize_only:
+        triangle.evaluate(1)
+        unary = np.zeros(allowed.shape)
+    if initialize_only or initial_ownership is None or not constant:
+        grouped_faces = faces if count == len(faces) else [
+            unary_union([faces[i] for i in np.flatnonzero(components == group)])
+            for group in range(count)]
+        grown, distances, has_seed, clearance = initialize(grouped_faces, allowed, coverages, edges, segments)
+        if initial_ownership is None:
+            initial = grown
+        if not initialize_only:
+            unary = _triangle_unaries(faces, visible, candidates, components, allowed, triangle_context,
+                                      distances, has_seed, clearance)
+        del distances, has_seed, clearance, grouped_faces
+    del graph
     can_cut = (np.any(allowed[edges[:,0]] != allowed[edges[:,1]],axis=1)
                | (allowed[edges[:,0]].sum(axis=1)>1))
     edges = edges[can_cut]
     segments = [segment for segment,retain in zip(segments,can_cut) if retain]
     eligibility = allowed[edges[:,0]] | allowed[edges[:,1]]
     progress(f"{len(edges)} candidate edges")
-    progress("sampling raster costs in bounded batches")
-    def evaluate(indexes):
-        return expression_costs(candidates, paths, [segments[i] for i in indexes], terms, crs,
-                                eligibility[indexes], expression, sampling_batch_memory_mb)
+    sources = candidates if sampling_candidates is None else sampling_candidates
+    measured_count = 0
+    if initialize_only:
+        labels = initial
+    else:
+        from ._markov_grid import GridSampler
+        from ._markov_refinement import GridLevel
 
-    progress("optimizing labels with measured costs")
-    labels,measured = explore(allowed,edges,segments,initial,unary,seam_exploration_fraction,
-                               evaluate,expression.metric,max_iterations,progress,
-                               length_power=expression.length_power)
-    cut = labels[edges[:,0]] != labels[edges[:,1]]
-    if not measured[cut].all():
-        raise RuntimeError("The selected seam has unmeasured edges")
+        if grid_level is None:
+            grid_level = GridLevel(edge_length, None, edge_length / 10, 0, "bilinear", 2, edge_length / 5)
+        sampler = grid_sampler or GridSampler(
+            crs, memory_mb=sampling_batch_memory_mb, base_spacing=grid_level.sample_spacing,
+        )
+        progress(f"sampling raster costs on a {grid_level.sample_spacing:g}-unit grid")
+
+        def evaluate(indexes):
+            return sampler.expression_costs(
+                sources, paths, [segments[i] for i in indexes], terms, eligibility[indexes],
+                expression, level=grid_level,
+            )
+
+        progress("optimizing labels with measured costs")
+        try:
+            labels, measured = explore(
+                allowed, edges, segments, initial, unary, seam_exploration_fraction,
+                evaluate, expression.metric, max_iterations, progress,
+                length_power=expression.length_power,
+            )
+        finally:
+            if grid_sampler is None:
+                sampler.close()
+        cut = labels[edges[:, 0]] != labels[edges[:, 1]]
+        if not measured[cut].all():
+            raise RuntimeError("The selected seam has unmeasured edges")
+        measured_count = int(measured.sum())
+    if diagnostics is not None:
+        diagnostics["changed"] = not np.array_equal(labels, initial)
+        diagnostics["measured_edges"] = measured_count
     labels = labels[components]
-    progress(f"{measured.sum()} measured edges; selected seams validated")
+    progress(f"{measured_count} measured edges; selected seams validated")
     incumbent = [shapely.set_precision(unary_union([face for face,owner in zip(faces,labels) if owner==label]),precision)
                  for label in range(len(candidates))]
     progress("merging labeled triangles into image polygons")

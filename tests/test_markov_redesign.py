@@ -13,6 +13,7 @@ from shapely.ops import unary_union
 from spectralmatch import markov_triangles
 from spectralmatch.seamline._markov_cost import CostExpression
 from spectralmatch.seamline._markov_exploration import initialize, explore
+from spectralmatch.seamline._markov_grid import _Readers
 from spectralmatch.seamline._markov_sampling import term_costs
 from .test_markov_triangles import _inputs, _assert_partition
 
@@ -213,14 +214,14 @@ def test_parent_can_reintroduce_image_omitted_by_child(tmp_path, monkeypatch):
         return [[('root', bounds, candidates)],
                 [('left', bounds, candidates[:2]), ('right', bounds, candidates[2:])]], {'root':['left', 'right']}
 
-    def solve(candidates, *args):
+    def solve(candidates, *args, **kwargs):
         names = {name for candidate in candidates for name in candidate}
         if names == {'image0', 'image1'}:
             return candidates[0]  # Simulate a child omitting the duplicate image.
         if names == {'image2'}:
             return candidates[0]
         parent_names.extend(names)
-        return native(candidates, *args)
+        return native(candidates, *args, **kwargs)
 
     monkeypatch.setattr(m, '_quadtree', tree)
     monkeypatch.setattr(m, '_solve_node', solve)
@@ -237,7 +238,7 @@ def test_unrelated_sampling_error_propagates(tmp_path, monkeypatch):
     source = _inputs(tmp_path)
     def fail(*args, **kwargs):
         raise RuntimeError('unrelated GDAL I/O failure')
-    monkeypatch.setattr(m._RasterSampler, 'sample', fail)
+    monkeypatch.setattr(_Readers, 'sample', fail)
     with pytest.raises(RuntimeError, match='unrelated GDAL'):
         markov_triangles(gpd.read_file(source).image_path.tolist(), str(tmp_path/'out.gpkg'),
                          input_footprints=source, mesh_max_edge_length_by_seam_distance={0: 4})
